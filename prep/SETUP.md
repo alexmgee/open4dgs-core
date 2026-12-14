@@ -353,7 +353,12 @@ from memfof import MEMFOF
 
 assert torch.cuda.is_available(), "CUDA is unavailable to PyTorch"
 checkpoint = "egorchistov/optical-flow-MEMFOF-Tartan-T-TSKH"
-model = MEMFOF.from_pretrained(checkpoint).eval().to("cuda")
+model = MEMFOF.from_pretrained(
+    checkpoint,
+    revision="6c6c9aa3ad64f93aee8efbc2f7a6e4535814ee96",
+    backbone_weights=None,
+    strict=True,
+).eval().to("cuda")
 inputs = torch.zeros((1, 3, 3, 256, 256), device="cuda")
 with torch.inference_mode():
     backward, forward = model(inputs)["flow"][-1].unbind(dim=1)
@@ -621,3 +626,41 @@ Mouse scrolling is handled by the innermost tmux session; use copy mode
 then `d`; this leaves that tmux session running as long as its server/host
 remains alive. Avoid `set -euo pipefail` in an interactive shell because a
 failed command can close the shell or pane.
+
+## Preparation performance and presets
+
+`prep/init/prep-roma-trigs-memory.py` enables a set of bit-identical CPU and GPU
+optimizations by default:
+
+- **RoMa v2 single-image feature cache (`O4D_ROMA_FEAT_CACHE=1`, `O4D_ROMA_CACHE_MAX`):**
+  reuses per-image DINOv3 and VGG19BN encoder features across camera pairs from
+  in-memory RGB frames without re-reading disk images. Default LRU capacity scales
+  with GPU VRAM (`32` under 16 GiB, `64` under 24 GiB, `120` on 24+ GiB).
+- **RoMa v2 spatial anchor grid cache (`O4D_ROMA_SPATIAL_CACHE=1`):** caches the
+  deterministic per-shape sampling anchor indices across pairs.
+- **MEMFOF async preparation and feature-map reuse (`O4D_MEMFOF_DIRECT_FAST=1`, `O4D_MEMFOF_FMAP_CACHE=1`):**
+  overlaps CPU triplet resize/pad with GPU inference and reuses ResNet-34 FPN
+  feature maps across adjacent keyframes and composed hops (using CUDA `bfloat16`
+  autocast when supported by the GPU).
+- **Batched CPU geometry, rigid motion, and motion budget (`O4D_FAST_CPU_GEOM=1`, `O4D_BATCH_GEOM=1`, `O4D_FAST_RIGID=1`, `O4D_FAST_BUDGET=1`):**
+  closed-form Brown-Conrady projection for non-fisheye models (falling back to
+  OpenCV for `OPENCV_FISHEYE`), batched multi-threaded DLT/reprojection/angle
+  filtering, flat-buffer color aggregation, parallel keyframe rigid-cluster fits
+  (using `fork` where available and sequential fallback on Windows), and
+  multi-threaded `cKDTree` queries.
+- **Uncompressed final NPZ output (`O4D_NPZ_COMPRESS=0`):** writes the final
+  keyframe `.npz` uncompressed by default to avoid single-threaded zlib stalls;
+  set `O4D_NPZ_COMPRESS=1` for smaller compressed files.
+
+Any toggle can be set to `0` to revert that stage to the baseline implementation.
+
+### Keyframe presets
+
+- **Universal default (`--frame-step 5`, 23 keyframes on a 120-frame clip):**
+  recommended default across both controlled studio captures and dark/cluttered
+  outdoor high-motion captures.
+- **Optional fast studio preset (`--frame-step 10 --temporal-frame-delta 5 --no-rigid-cluster-motion`, 12 keyframes):**
+  nearly halves preparation wall time on clean indoor studio rigs while keeping
+  3-seed holdout parity, but sparser temporal anchoring can increase downstream
+  training relocation churn and cause seed-dependent early-frame instability on
+  cluttered outdoor high-motion captures.

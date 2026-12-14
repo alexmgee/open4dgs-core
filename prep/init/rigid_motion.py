@@ -28,7 +28,8 @@ inlier test and keep their per-point tracks.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+import os
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -112,21 +113,27 @@ def median_spacing(points: np.ndarray, cap: int = 20000, seed: int = 0) -> float
     pts = points
     if len(pts) > cap:
         pts = pts[np.random.default_rng(seed).choice(len(pts), cap, replace=False)]
-    d, _ = cKDTree(pts).query(pts, k=2)
+    _w = max(1, min(16, os.cpu_count() or 1)) if os.environ.get("O4D_FAST_RIGID", "1") != "0" else 1
+    d, _ = cKDTree(pts).query(pts, k=2, workers=_w)
     return float(np.median(d[:, 1]))
 
 
 def _fit_cluster(
     x: np.ndarray, e: np.ndarray, xcol: np.ndarray,
     target_tree: cKDTree, target_xyzc: np.ndarray,
-    spacing: float, colour_w: float, p: RigidMotionParams, rng: np.random.Generator,
+    spacing: float, colour_w: float, p: RigidMotionParams, rng: Optional[np.random.Generator],
+    pre_idx: Optional[np.ndarray] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], str]:
     """RANSAC rigid fit of x -> e (gated tracks), then trimmed ICP to the target cloud."""
     n = len(x)
     inlier_thr = p.inlier_spacings * spacing
     if n < max(3, p.min_tracks):
         return None, None, "few"
-    idx = np.stack([rng.choice(n, 3, replace=False) for _ in range(p.ransac_iters)])
+    if pre_idx is not None:
+        idx = pre_idx
+    else:
+        assert rng is not None
+        idx = np.stack([rng.choice(n, 3, replace=False) for _ in range(p.ransac_iters)])
     r_h, t_h = kabsch_batch(x[idx], e[idx])
     res = np.linalg.norm(np.einsum("hij,nj->hni", r_h, x) + t_h[:, None, :] - e[None], axis=2)
     counts = (res < inlier_thr).sum(1)
@@ -153,6 +160,14 @@ def _fit_cluster(
     if np.isfinite(rms) and rms <= inlier_thr and moved >= p.min_motion_spacings * spacing:
         return r_icp, t_icp, "ok"
     return r, t, "ok"
+
+
+_RIGID_KF_RUNNER = None
+_RIGID_KF_TASKS = None
+
+
+def _rigid_kf_worker(task_idx: int):
+    return _RIGID_KF_RUNNER(_RIGID_KF_TASKS[task_idx])
 
 
 def rigid_cluster_motion(
@@ -186,6 +201,13 @@ def rigid_cluster_motion(
     kf_set = set(int(k) for k in keyframes)
     rows_of = {int(k): np.nonzero(sf == k)[0] for k in keyframes}
 
+    # Pre-build 3D surface trees once per keyframe, pre-draw exact sequential
+    # RANSAC indices, and run keyframes in parallel via fork Pool where supported.
+    _fast_rigid = os.environ.get("O4D_FAST_RIGID", "1") != "0"
+    _rigid_workers = max(1, min(16, int(os.environ.get("O4D_RIGID_WORKERS", str(os.cpu_count() or 1)))))
+    _pos_trees = {int(k): cKDTree(pos[rows_of[int(k)]]) for k in keyframes} if _fast_rigid else {}
+
+    _kf_tasks = []
     for k in keyframes:
         k = int(k)
         rows = rows_of[k]
@@ -195,6 +217,12 @@ def rigid_cluster_motion(
         spacing = median_spacing(pos[rows], seed=p.seed)
         if spacing <= 0:
             continue
+        nb_map = {}
+        for name, nb in (("fwd", k + frame_delta), ("bwd", k - frame_delta)):
+            if nb in kf_set:
+                nb_map[name] = nb
+        if not nb_map:
+            continue
         colour_w = p.colour_spacings_per_0p1 * spacing / 0.1
         size = p.cluster_size if p.cluster_size > 0 else p.cluster_size_spacings * spacing
         x_all = pos[rows]
@@ -202,36 +230,78 @@ def rigid_cluster_motion(
         e_bwd = x_all - d * vel[rows] + 0.5 * acc[rows] * d * d
         f = flags[rows]
         have = {"fwd": (f & TRACK_FWD) > 0, "bwd": (f & TRACK_BWD) > 0}
+        ends_init = {"fwd": e_fwd, "bwd": e_bwd}
+        keys = np.floor(x_all / size).astype(np.int64)
+        _, cluster_id = np.unique(keys, axis=0, return_inverse=True)
+        cluster_id = cluster_id.reshape(-1)
+        order = np.argsort(cluster_id, kind="stable")
+        bounds = np.flatnonzero(np.diff(cluster_id[order])) + 1
+        clusters_list = [m for m in np.split(order, bounds) if len(m) >= p.min_cluster_points]
+
+        if _fast_rigid:
+            on_full = {}
+            tr_map = {}
+            on_tr_map = {}
+            for name, nb in nb_map.items():
+                tr = np.nonzero(have[name])[0]
+                tr_map[name] = tr
+                if len(tr) > 0:
+                    on_tr = _pos_trees[nb].query(ends_init[name][tr], workers=_rigid_workers)[0] < p.gate_spacings * spacing
+                    on_tr_map[name] = on_tr
+                    of = np.zeros(len(rows), bool)
+                    of[tr] = on_tr
+                    on_full[name] = of
+                else:
+                    on_tr_map[name] = np.zeros(0, bool)
+                    on_full[name] = np.zeros(len(rows), bool)
+            pre_indices: Dict[Tuple[int, str], np.ndarray] = {}
+            for c_i, members in enumerate(clusters_list):
+                for name in nb_map:
+                    tracked = members[have[name][members]]
+                    if len(tracked) < p.min_tracks:
+                        continue
+                    gate = on_full[name][tracked]
+                    n_gate = int(gate.sum())
+                    if n_gate < max(3, p.min_tracks):
+                        continue
+                    e_g = ends_init[name][tracked][gate]
+                    moving = np.linalg.norm(e_g - x_all[tracked][gate], axis=1) >= p.min_motion_spacings * spacing
+                    if int(moving.sum()) < p.min_tracks:
+                        continue
+                    pre_indices[(c_i, name)] = np.stack(
+                        [rng.choice(n_gate, 3, replace=False) for _ in range(p.ransac_iters)]
+                    )
+            _kf_tasks.append((k, rows, spacing, colour_w, nb_map, clusters_list, tr_map, on_tr_map, on_full, pre_indices))
+        else:
+            _kf_tasks.append((k, rows, spacing, colour_w, nb_map, clusters_list, None, None, None, None))
+
+    def _run_one_kf(task):
+        k, rows, spacing, colour_w, nb_map, clusters_list, tr_map, on_tr_map, on_full, pre_indices = task
+        x_all = pos[rows]
+        e_fwd = x_all + d * vel[rows] + 0.5 * acc[rows] * d * d
+        e_bwd = x_all - d * vel[rows] + 0.5 * acc[rows] * d * d
+        f_k = flags[rows].copy()
+        have = {"fwd": (f_k & TRACK_FWD) > 0, "bwd": (f_k & TRACK_BWD) > 0}
         ends = {"fwd": e_fwd.copy(), "bwd": e_bwd.copy()}
         avail = {"fwd": have["fwd"].copy(), "bwd": have["bwd"].copy()}
         lost_vote = {"fwd": np.zeros(len(rows), bool), "bwd": np.zeros(len(rows), bool)}
+        changed_k = np.zeros(len(rows), bool)
+        kstats = RigidMotionStats()
+        kstats.keyframes = 1
         targets = {}
-        for name, nb in (("fwd", k + frame_delta), ("bwd", k - frame_delta)):
-            if nb in kf_set:
-                t_rows = rows_of[nb]
-                xyzc = np.c_[pos[t_rows], col[t_rows] * colour_w]
-                targets[name] = (cKDTree(pos[t_rows]), cKDTree(xyzc), xyzc)
-        if not targets:
-            continue
-        stats.keyframes += 1
-        fitted = {"fwd": [], "bwd": []}      # (member row indices into `rows`, R, t)
-
-        # Local evidence: the measured tracks of each row's neighbours (as tracked,
-        # before any replacement), counting only neighbours whose own endpoint lands on
-        # the neighbour keyframe's surface. A row takes a fit only if more of them
-        # agree with the fit than with the row's current motion. A stuck point on a
-        # moving part is surrounded by points that move with the fit (its stuck
-        # neighbours mostly land in empty space and do not vote); a still surface next
-        # to it is surrounded by points that stay put -- even when the moving part's
-        # motion would carry the still surface onto itself (a torso behind an arm
-        # swinging parallel to it), which the surface gate alone cannot catch.
+        for name, nb in nb_map.items():
+            t_rows = rows_of[nb]
+            xyzc = np.c_[pos[t_rows], col[t_rows] * colour_w]
+            surf_t = _pos_trees[nb] if _fast_rigid else cKDTree(pos[t_rows])
+            targets[name] = (surf_t, cKDTree(xyzc), xyzc)
+        fitted = {"fwd": [], "bwd": []}
         local = {}
         for name in targets:
-            tr = np.nonzero(have[name])[0]
+            tr = tr_map[name] if tr_map is not None else np.nonzero(have[name])[0]
             if len(tr) == 0:
                 local[name] = None
                 continue
-            on = targets[name][0].query(ends[name][tr])[0] < p.gate_spacings * spacing
+            on = on_tr_map[name] if on_tr_map is not None else (targets[name][0].query(ends[name][tr])[0] < p.gate_spacings * spacing)
             local[name] = (cKDTree(x_all[tr]), tr, ends[name][tr].copy(), on)
 
         def fit_supported(name: str, sel: np.ndarray, r: np.ndarray, t: np.ndarray) -> np.ndarray:
@@ -246,53 +316,49 @@ def rigid_cluster_motion(
             thr = p.inlier_spacings * spacing
             x_n = x_all[tr[j]]
             for_fit = np.linalg.norm(e_tr[j] - (x_n @ r.T + t), axis=2) <= thr
-            own_disp = (ends[name][sel] - x_all[sel])[:, None, :]       # the row's current motion
+            own_disp = (ends[name][sel] - x_all[sel])[:, None, :]
             for_own = np.linalg.norm((e_tr[j] - x_n) - own_disp, axis=2) <= thr
             a = (for_fit & vote).sum(1)
             b = (for_own & ~for_fit & vote).sum(1)
             return a >= b
-        keys = np.floor(x_all / size).astype(np.int64)
-        _, cluster_id = np.unique(keys, axis=0, return_inverse=True)
-        cluster_id = cluster_id.reshape(-1)
-        order = np.argsort(cluster_id, kind="stable")
-        bounds = np.flatnonzero(np.diff(cluster_id[order])) + 1
-        for members in np.split(order, bounds):
-            if len(members) < p.min_cluster_points:
-                continue
-            stats.clusters += 1
+
+        col_rows = col[rows]
+        for c_i, members in enumerate(clusters_list):
+            kstats.clusters += 1
             for name, (surf_tree, tree6, xyzc) in targets.items():
                 tracked = members[have[name][members]]
                 if len(tracked) < p.min_tracks:
                     continue
                 e = ends[name][tracked]
-                gate = surf_tree.query(e)[0] < p.gate_spacings * spacing
-                stats.gated_out[name] += int((~gate).sum())
+                gate = on_full[name][tracked] if on_full is not None else (surf_tree.query(e)[0] < p.gate_spacings * spacing)
+                kstats.gated_out[name] += int((~gate).sum())
                 moving = np.linalg.norm(e[gate] - x_all[tracked][gate], axis=1) >= p.min_motion_spacings * spacing
                 if int(moving.sum()) < p.min_tracks:
                     continue
+                pre_idx = pre_indices.get((c_i, name)) if pre_indices is not None else None
                 r, t, why = _fit_cluster(
-                    x_all[tracked][gate], e[gate], col[rows][tracked][gate],
-                    tree6, xyzc, spacing, colour_w, p, rng,
+                    x_all[tracked][gate], e[gate], col_rows[tracked][gate],
+                    tree6, xyzc, spacing, colour_w, p, None if pre_idx is not None else rng,
+                    pre_idx=pre_idx,
                 )
                 if r is None:
                     if why == "static":
-                        stats.skipped_static[name] += 1
+                        kstats.skipped_static[name] += 1
                     elif why == "low_inliers":
-                        stats.skipped_low_inliers[name] += 1
+                        kstats.skipped_low_inliers[name] += 1
                     continue
-                stats.fits[name] += 1
+                kstats.fits[name] += 1
                 fitted[name].append((members, r, t))
                 pred = x_all[members] @ r.T + t
                 cur = ends[name][members]
-                # Keep a measured endpoint if it agrees with the fit and lands on the
-                # neighbour keyframe's surface. Otherwise take the fit -- but only where
-                # the fit itself lands on that surface: a cluster can straddle a moving
-                # part and a still one, and a still point carried by the moving part's
-                # motion ends up in empty space, so its own endpoint is left alone.
+                if on_full is not None:
+                    cur_on = on_full[name][members]
+                else:
+                    cur_on = surf_tree.query(cur)[0] < p.gate_spacings * spacing
                 keep = (
                     avail[name][members]
                     & (np.linalg.norm(cur - pred, axis=1) <= p.inlier_spacings * spacing)
-                    & (surf_tree.query(cur)[0] < p.gate_spacings * spacing)
+                    & cur_on
                 )
                 pred_on = surf_tree.query(pred)[0] < p.gate_spacings * spacing
                 replace = ~keep & pred_on
@@ -300,20 +366,14 @@ def rigid_cluster_motion(
                     sup = fit_supported(name, members[replace], r, t)
                     lost_vote[name][members[replace][~sup]] = True
                     replace[replace] = sup
-                stats.replaced[name] += int((replace & avail[name][members]).sum())
-                stats.filled_untracked[name] += int((replace & ~avail[name][members]).sum())
+                kstats.replaced[name] += int((replace & avail[name][members]).sum())
+                kstats.filled_untracked[name] += int((replace & ~avail[name][members]).sum())
                 tgt = members[replace]
                 ends[name][tgt] = pred[replace]
                 avail[name][tgt] = True
-                flags[rows[tgt]] |= RIGID_FWD if name == "fwd" else RIGID_BWD
-                changed[rows[tgt]] = True
+                f_k[tgt] |= RIGID_FWD if name == "fwd" else RIGID_BWD
+                changed_k[tgt] = True
 
-        # Rows touching a fitted cluster (within 2 spacings of one of its points) but
-        # left out of it -- voxel boundaries, clusters too small to fit -- are judged
-        # by that cluster's fit with the same rule as its members: a measured endpoint
-        # is kept only if it agrees with the fit and lands on the neighbour surface;
-        # otherwise the row takes the fit. Growth continues outward along the
-        # contiguous surface for a few hops of <= 2 spacings.
         for name, fits in fitted.items():
             if not fits:
                 continue
@@ -350,48 +410,75 @@ def rigid_cluster_motion(
                         lost_vote[name][sel[take][~sup]] = True
                         take[take] = sup
                     rep = sel[take]
-                    stats.replaced[name] += int((avail[name][rep]).sum())
-                    stats.filled_untracked[name] += int((~avail[name][rep]).sum())
+                    kstats.replaced[name] += int((avail[name][rep]).sum())
+                    kstats.filled_untracked[name] += int((~avail[name][rep]).sum())
                     ends[name][rep] = pred[take]
                     avail[name][rep] = True
-                    flags[rows[rep]] |= rigid_bit
-                    changed[rows[rep]] = True
+                    f_k[rep] |= rigid_bit
+                    changed_k[rep] = True
                     candidate[sel] = False
-                    # Only rows that move with this fit (kept as consistent, or taken)
-                    # carry the growth further; a still neighbour stops it.
                     grow = sel[keep | take]
                     new_members.append(grow); new_fit.append(np.full(len(grow), i_fit))
                 member_idx = np.concatenate([member_idx] + new_members)
                 fit_of = np.concatenate([fit_of] + new_fit)
 
         if p.keep_inherited_on_vote:
-            # The vote favoured the row's current endpoint over the fit: keep it for the rebuild
-            # (ends[name] still holds it) rather than extrapolating from the other endpoint.
             for name in ("fwd", "bwd"):
                 kept = lost_vote[name] & ~avail[name]
-                stats.kept_on_vote[name] += int(kept.sum())
+                kstats.kept_on_vote[name] += int(kept.sum())
                 avail[name] |= kept
 
-        # Rebuild velocity / acceleration for changed rows from their endpoints.
-        ch = changed[rows]
-        if not ch.any():
-            continue
-        both = ch & avail["fwd"] & avail["bwd"]
-        only_f = ch & avail["fwd"] & ~avail["bwd"]
-        only_b = ch & avail["bwd"] & ~avail["fwd"]
-        x = x_all
-        r_idx = rows[both]
-        vel[r_idx] = (ends["fwd"][both] - ends["bwd"][both]) / (2.0 * d)
-        acc[r_idx] = (ends["fwd"][both] - 2.0 * x[both] + ends["bwd"][both]) / (d * d)
-        has_acc[r_idx] = True
-        r_idx = rows[only_f]
-        vel[r_idx] = (ends["fwd"][only_f] - x[only_f]) / d
-        acc[r_idx] = 0.0
-        has_acc[r_idx] = False
-        r_idx = rows[only_b]
-        vel[r_idx] = (x[only_b] - ends["bwd"][only_b]) / d
-        acc[r_idx] = 0.0
-        has_acc[r_idx] = False
+        vel_k = vel[rows].copy()
+        acc_k = acc[rows].copy()
+        has_acc_k = has_acc[rows].copy()
+        ch = changed_k
+        if ch.any():
+            both = ch & avail["fwd"] & avail["bwd"]
+            only_f = ch & avail["fwd"] & ~avail["bwd"]
+            only_b = ch & avail["bwd"] & ~avail["fwd"]
+            vel_k[both] = (ends["fwd"][both] - ends["bwd"][both]) / (2.0 * d)
+            acc_k[both] = (ends["fwd"][both] - 2.0 * x_all[both] + ends["bwd"][both]) / (d * d)
+            has_acc_k[both] = True
+            vel_k[only_f] = (ends["fwd"][only_f] - x_all[only_f]) / d
+            acc_k[only_f] = 0.0
+            has_acc_k[only_f] = False
+            vel_k[only_b] = (x_all[only_b] - ends["bwd"][only_b]) / d
+            acc_k[only_b] = 0.0
+            has_acc_k[only_b] = False
+        return rows, vel_k, acc_k, has_acc_k, f_k, changed_k, kstats
+
+    import multiprocessing as mp
+    if _fast_rigid and _rigid_workers > 1 and len(_kf_tasks) > 1 and "fork" in mp.get_all_start_methods():
+        global _RIGID_KF_RUNNER, _RIGID_KF_TASKS
+        _RIGID_KF_RUNNER = _run_one_kf
+        _RIGID_KF_TASKS = _kf_tasks
+        try:
+            n_w = min(_rigid_workers, len(_kf_tasks))
+            with mp.get_context("fork").Pool(n_w) as pool:
+                results = pool.map_async(_rigid_kf_worker, list(range(len(_kf_tasks)))).get(timeout=1800)
+        finally:
+            _RIGID_KF_RUNNER = None
+            _RIGID_KF_TASKS = None
+    else:
+        results = [_run_one_kf(t) for t in _kf_tasks]
+
+    for rows, vel_k, acc_k, has_acc_k, f_k, changed_k, kstats in results:
+        if changed_k.any():
+            vel[rows] = vel_k
+            acc[rows] = acc_k
+            has_acc[rows] = has_acc_k
+            flags[rows] = f_k
+            changed[rows] = changed_k
+        stats.keyframes += kstats.keyframes
+        stats.clusters += kstats.clusters
+        for name in ("fwd", "bwd"):
+            stats.fits[name] += kstats.fits[name]
+            stats.skipped_static[name] += kstats.skipped_static[name]
+            stats.skipped_low_inliers[name] += kstats.skipped_low_inliers[name]
+            stats.gated_out[name] += kstats.gated_out[name]
+            stats.replaced[name] += kstats.replaced[name]
+            stats.filled_untracked[name] += kstats.filled_untracked[name]
+            stats.kept_on_vote[name] += kstats.kept_on_vote[name]
 
     stats.rows_changed = int(changed.sum())
     return (
@@ -411,8 +498,9 @@ def track_flags_for_rows(
     flags = np.zeros((n,), np.uint8)
     if n == 0 or len(tracked_positions) == 0:
         return flags
+    _w = max(1, min(16, os.cpu_count() or 1)) if os.environ.get("O4D_FAST_RIGID", "1") != "0" else 1
     dist, idx = cKDTree(np.asarray(tracked_positions, np.float64)).query(
-        np.asarray(row_positions, np.float64), k=1
+        np.asarray(row_positions, np.float64), k=1, workers=_w
     )
     hit = dist <= tol
     flags[hit] |= TRACK_FWD

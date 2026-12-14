@@ -12,7 +12,11 @@ only serves the temporal tracks (``--temporal-backend memfof``).
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
+import hashlib
+import os
 from pathlib import Path
 from typing import Any, Optional, Protocol
 
@@ -359,6 +363,21 @@ class RoMaV2Backend:
         self.spatial_fraction = float(np.clip(spatial_fraction, 0.0, 1.0))
         self.name = f"roma-v2-{setting}"
         self.supports_reverse = bool(getattr(self._model, "bidirectional", False))
+        # Single-image DINOv3 + VGG19BN feature LRU cache reused across camera pairs.
+        self._feat_cache: OrderedDict[tuple, dict] = OrderedDict()
+        default_cap = 120
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            try:
+                total_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
+                if total_gb < 16.0:
+                    default_cap = 32
+                elif total_gb < 24.0:
+                    default_cap = 64
+            except Exception:
+                pass
+        self._feat_cache_max = max(0, int(os.environ.get("O4D_ROMA_CACHE_MAX", str(default_cap))))
+        self._feat_cache_hits = 0
+        self._feat_cache_misses = 0
 
     @staticmethod
     def _directional_spatial_samples(
@@ -407,89 +426,90 @@ class RoMaV2Backend:
             )
 
         h_map, w_map = int(field.shape[0]), int(field.shape[1])
-        row_edges = np.linspace(0, h_map, grid + 1, dtype=np.int64)
-        col_edges = np.linspace(0, w_map, grid + 1, dtype=np.int64)
-        cells = [
-            (int(row_edges[r]), int(row_edges[r + 1]),
-             int(col_edges[c]), int(col_edges[c + 1]))
-            for r in range(grid)
-            for c in range(grid)
-            if row_edges[r + 1] > row_edges[r] and col_edges[c + 1] > col_edges[c]
-        ]
-        if not cells:
-            empty_pts = np.zeros((0, 2), dtype=np.float32)
-            return empty_pts, empty_pts, np.zeros((0,), dtype=np.float32)
-
-        base, remainder = divmod(int(num), len(cells))
-        # Spread remainder slots across the image deterministically. This must
-        # not depend on pair confidence or source anchors would differ by pair.
-        bonus = np.zeros((len(cells),), dtype=np.int64)
-        if remainder > 0:
-            bonus_idx = np.floor(
-                (np.arange(remainder, dtype=np.float64) + 0.5)
-                * (len(cells) / float(remainder))
-            ).astype(np.int64)
-            bonus[np.clip(bonus_idx, 0, len(cells) - 1)] = 1
-
-        src_parts: list[torch.Tensor] = []
-        dst_parts: list[torch.Tensor] = []
-        cert_parts: list[torch.Tensor] = []
-        for cell_idx, (r0, r1, c0, c1) in enumerate(cells):
-            quota = int(base + bonus[cell_idx])
-            if quota <= 0:
-                continue
-            cell_h, cell_w = r1 - r0, c1 - c0
-            take = min(quota, int(cell_h * cell_w))
-            if take <= 0:
-                continue
-            # A near-square subgrid avoids the stripes produced by uniform
-            # sampling of row-major flattened indices. Dropping the final few
-            # Cartesian points when the quota is not factorable remains
-            # deterministic across every camera pair.
-            n_rows = max(
-                1,
-                int(np.ceil(np.sqrt(take * (cell_h / max(cell_w, 1))))),
-            )
-            n_cols = max(1, int(np.ceil(take / float(n_rows))))
-            ys_1d = torch.floor(
-                (torch.arange(n_rows, device=field.device, dtype=torch.float32) + 0.5)
-                * (float(cell_h) / float(n_rows))
-            ).to(torch.int64) + r0
-            xs_1d = torch.floor(
-                (torch.arange(n_cols, device=field.device, dtype=torch.float32) + 0.5)
-                * (float(cell_w) / float(n_cols))
-            ).to(torch.int64) + c0
-            ys, xs = torch.meshgrid(ys_1d, xs_1d, indexing="ij")
-            ys = ys.reshape(-1)[:take]
-            xs = xs.reshape(-1)[:take]
-            dst_norm = field[ys, xs]
-            values = cert_map[ys, xs]
-            src_uv = torch.stack(
+        # Cache the deterministic (ys, xs, src_uv) grid anchors per shape and device.
+        _scache = getattr(RoMaV2Backend, "_spatial_anchor_cache", None)
+        if _scache is None:
+            _scache = {}
+            RoMaV2Backend._spatial_anchor_cache = _scache
+        _skey = (h_map, w_map, int(num), int(grid), int(h_src), int(w_src), str(field.device))
+        _cached_anchors = _scache.get(_skey) if os.environ.get("O4D_ROMA_SPATIAL_CACHE", "1") != "0" else None
+        if _cached_anchors is None:
+            row_edges = np.linspace(0, h_map, grid + 1, dtype=np.int64)
+            col_edges = np.linspace(0, w_map, grid + 1, dtype=np.int64)
+            cells = [
+                (int(row_edges[r]), int(row_edges[r + 1]),
+                 int(col_edges[c]), int(col_edges[c + 1]))
+                for r in range(grid)
+                for c in range(grid)
+                if row_edges[r + 1] > row_edges[r] and col_edges[c + 1] > col_edges[c]
+            ]
+            if not cells:
+                empty_pts = np.zeros((0, 2), dtype=np.float32)
+                return empty_pts, empty_pts, np.zeros((0,), dtype=np.float32)
+            base, remainder = divmod(int(num), len(cells))
+            bonus = np.zeros((len(cells),), dtype=np.int64)
+            if remainder > 0:
+                bonus_idx = np.floor(
+                    (np.arange(remainder, dtype=np.float64) + 0.5)
+                    * (len(cells) / float(remainder))
+                ).astype(np.int64)
+                bonus[np.clip(bonus_idx, 0, len(cells) - 1)] = 1
+            ys_list: list[torch.Tensor] = []
+            xs_list: list[torch.Tensor] = []
+            for cell_idx, (r0, r1, c0, c1) in enumerate(cells):
+                quota = int(base + bonus[cell_idx])
+                if quota <= 0:
+                    continue
+                cell_h, cell_w = r1 - r0, c1 - c0
+                take = min(quota, int(cell_h * cell_w))
+                if take <= 0:
+                    continue
+                n_rows = max(
+                    1,
+                    int(np.ceil(np.sqrt(take * (cell_h / max(cell_w, 1))))),
+                )
+                n_cols = max(1, int(np.ceil(take / float(n_rows))))
+                ys_1d = torch.floor(
+                    (torch.arange(n_rows, device=field.device, dtype=torch.float32) + 0.5)
+                    * (float(cell_h) / float(n_rows))
+                ).to(torch.int64) + r0
+                xs_1d = torch.floor(
+                    (torch.arange(n_cols, device=field.device, dtype=torch.float32) + 0.5)
+                    * (float(cell_w) / float(n_cols))
+                ).to(torch.int64) + c0
+                ys_g, xs_g = torch.meshgrid(ys_1d, xs_1d, indexing="ij")
+                ys_list.append(ys_g.reshape(-1)[:take])
+                xs_list.append(xs_g.reshape(-1)[:take])
+            if not ys_list:
+                empty_pts = np.zeros((0, 2), dtype=np.float32)
+                return empty_pts, empty_pts, np.zeros((0,), dtype=np.float32)
+            ys_all = torch.cat(ys_list, dim=0)
+            xs_all = torch.cat(xs_list, dim=0)
+            src_all = torch.stack(
                 [
-                    (xs.to(torch.float32) + 0.5) * (float(w_src) / float(w_map)),
-                    (ys.to(torch.float32) + 0.5) * (float(h_src) / float(h_map)),
+                    (xs_all.to(torch.float32) + 0.5) * (float(w_src) / float(w_map)),
+                    (ys_all.to(torch.float32) + 0.5) * (float(h_src) / float(h_map)),
                 ],
                 dim=-1,
             )
-            dst_uv = torch.stack(
-                [
-                    dst_norm[:, 0].to(torch.float32) * (float(w_dst) / 2.0)
-                    + (float(w_dst) / 2.0),
-                    dst_norm[:, 1].to(torch.float32) * (float(h_dst) / 2.0)
-                    + (float(h_dst) / 2.0),
-                ],
-                dim=-1,
-            )
-            src_parts.append(src_uv)
-            dst_parts.append(dst_uv)
-            cert_parts.append(values.to(torch.float32))
+            _cached_anchors = (ys_all, xs_all, src_all)
+            if os.environ.get("O4D_ROMA_SPATIAL_CACHE", "1") != "0":
+                if len(_scache) >= 32:
+                    _scache.clear()
+                _scache[_skey] = _cached_anchors
 
-        if not src_parts:
-            empty_pts = np.zeros((0, 2), dtype=np.float32)
-            return empty_pts, empty_pts, np.zeros((0,), dtype=np.float32)
-        src = torch.cat(src_parts, dim=0)
-        dst = torch.cat(dst_parts, dim=0)
-        cert = torch.cat(cert_parts, dim=0)
+        ys_all, xs_all, src = _cached_anchors
+        dst_norm = field[ys_all, xs_all]
+        cert = cert_map[ys_all, xs_all].to(torch.float32)
+        dst = torch.stack(
+            [
+                dst_norm[:, 0].to(torch.float32) * (float(w_dst) / 2.0)
+                + (float(w_dst) / 2.0),
+                dst_norm[:, 1].to(torch.float32) * (float(h_dst) / 2.0)
+                + (float(h_dst) / 2.0),
+            ],
+            dim=-1,
+        )
         finite = torch.isfinite(src).all(dim=1) & torch.isfinite(dst).all(dim=1)
         finite &= torch.isfinite(cert)
         return (
@@ -567,6 +587,155 @@ class RoMaV2Backend:
             out["overlap_BA"] = weighted(out["overlap_BA"], mask_b)
         return out
 
+    def _get_image_features(self, path: Path, image: Optional[np.ndarray]) -> dict:
+        m = self._model
+        H_lr, W_lr = int(m.H_lr), int(m.W_lr)
+        H_hr = None if m.H_hr is None else int(m.H_hr)
+        W_hr = None if m.W_hr is None else int(m.W_hr)
+        use_mem = (
+            isinstance(image, np.ndarray)
+            and image.ndim == 3
+            and image.shape[2] == 3
+            and image.dtype == np.uint8
+        )
+        sig = None
+        if use_mem:
+            sig = hashlib.blake2b(
+                np.ascontiguousarray(image[::32, ::32]).tobytes(), digest_size=8
+            ).digest()
+        key = (str(path), image.shape if use_mem else None, sig, H_lr, W_lr, H_hr, W_hr)
+        cached = self._feat_cache.get(key)
+        if cached is not None:
+            self._feat_cache.move_to_end(key)
+            self._feat_cache_hits += 1
+            return cached
+        self._feat_cache_misses += 1
+        with torch.inference_mode():
+            img_in = (image if image.flags.writeable else image.copy()) if use_mem else str(path)
+            img = m._load_image(img_in)
+            img_lr = F.interpolate(
+                img, size=(H_lr, W_lr), mode="bicubic", align_corners=False, antialias=True
+            )
+            f_lr = tuple(m.f(img_lr))
+            ref_lr = m.refiner_features(img_lr)
+            if H_hr is not None and W_hr is not None:
+                img_hr = F.interpolate(
+                    img, size=(H_hr, W_hr), mode="bicubic", align_corners=False, antialias=True
+                )
+                ref_hr = m.refiner_features(img_hr)
+            else:
+                img_hr = None
+                ref_hr = None
+        entry = {
+            "img_lr": img_lr,
+            "img_hr": img_hr,
+            "f_lr": f_lr,
+            "ref_lr": ref_lr,
+            "ref_hr": ref_hr,
+        }
+        if self._feat_cache_max > 0:
+            self._feat_cache[key] = entry
+            while len(self._feat_cache) > self._feat_cache_max:
+                self._feat_cache.popitem(last=False)
+        return entry
+
+    def _match_from_cached_features(self, fa: dict, fb: dict) -> dict[str, torch.Tensor]:
+        from romav2.romav2 import _interpolate_warp_and_confidence, _map_confidence
+
+        m = self._model
+        if torch.get_float32_matmul_precision() != "highest":
+            raise RuntimeError("Float32 matmul precision must be set to highest")
+        with torch.inference_mode():
+            # Pass shallow list copies: romav2.matcher._compute_head_preds mutates
+            # f_list_A[-1] in place, so cached tuples must never be passed directly.
+            matcher_output = m.matcher(
+                list(fa["f_lr"]),
+                list(fb["f_lr"]),
+                img_A=fa["img_lr"],
+                img_B=fb["img_lr"],
+                bidirectional=m.bidirectional,
+            )
+            warp_AB = matcher_output["warp_AB"]
+            confidence_AB = matcher_output["confidence_AB"]
+            if m.bidirectional:
+                warp_BA = matcher_output["warp_BA"]
+                confidence_BA = matcher_output["confidence_BA"]
+            else:
+                warp_BA = None
+                confidence_BA = None
+
+            stages = (
+                (fa["img_lr"], fb["img_lr"], fa["ref_lr"], fb["ref_lr"]),
+                (fa["img_hr"], fb["img_hr"], fa["ref_hr"], fb["ref_hr"]),
+            )
+            has_hr = fa["img_hr"] is not None and fb["img_hr"] is not None
+            for stage, (img_A, img_B, ref_A, ref_B) in enumerate(stages):
+                if img_A is None or img_B is None:
+                    continue
+                _, _, H, W = img_A.shape
+                scale_factor = torch.tensor(
+                    (W / m.anchor_width, H / m.anchor_height), device=img_A.device
+                )
+                for patch_size_str, refiner in m.refiners.items():
+                    patch_size = int(patch_size_str)
+                    zero_out_precision = has_hr and patch_size == 4 and stage == 1
+                    warp_AB, confidence_AB = _interpolate_warp_and_confidence(
+                        warp=warp_AB,
+                        confidence=confidence_AB,
+                        H=H,
+                        W=W,
+                        patch_size=patch_size,
+                        zero_out_precision=zero_out_precision,
+                    )
+                    if m.bidirectional:
+                        warp_BA, confidence_BA = _interpolate_warp_and_confidence(
+                            warp=warp_BA,
+                            confidence=confidence_BA,
+                            H=H,
+                            W=W,
+                            patch_size=patch_size,
+                            zero_out_precision=zero_out_precision,
+                        )
+                    ref_out_AB = refiner(
+                        f_A=ref_A[patch_size],
+                        f_B=ref_B[patch_size],
+                        prev_warp=warp_AB,
+                        prev_confidence=confidence_AB,
+                        scale_factor=scale_factor,
+                    )
+                    warp_AB, confidence_AB = ref_out_AB["warp"], ref_out_AB["confidence"]
+                    if m.bidirectional:
+                        ref_out_BA = refiner(
+                            f_A=ref_B[patch_size],
+                            f_B=ref_A[patch_size],
+                            prev_warp=warp_BA,
+                            prev_confidence=confidence_BA,
+                            scale_factor=scale_factor,
+                        )
+                        warp_BA, confidence_BA = ref_out_BA["warp"], ref_out_BA["confidence"]
+
+            overlap_AB, precision_AB = _map_confidence(
+                confidence=confidence_AB, threshold=m.threshold
+            )
+            if m.bidirectional:
+                overlap_BA, precision_BA = _map_confidence(
+                    confidence=confidence_BA, threshold=m.threshold
+                )
+            else:
+                overlap_BA = None
+                precision_BA = None
+
+            return {
+                "warp_AB": warp_AB.clone(),
+                "confidence_AB": confidence_AB.clone(),
+                "overlap_AB": overlap_AB.clone(),
+                "precision_AB": precision_AB.clone(),
+                "warp_BA": warp_BA.clone() if warp_BA is not None else None,
+                "confidence_BA": confidence_BA.clone() if confidence_BA is not None else None,
+                "overlap_BA": overlap_BA.clone() if overlap_BA is not None else None,
+                "precision_BA": precision_BA.clone() if precision_BA is not None else None,
+            }
+
     def build_dense(
         self,
         path_a: Path,
@@ -578,8 +747,13 @@ class RoMaV2Backend:
         mask_b: Optional[np.ndarray] = None,
         mask_min_fg_alpha: float = 0.5,
     ) -> DenseMatch:
-        with torch.inference_mode():
-            preds = self._model.match(str(path_a), str(path_b))
+        if os.environ.get("O4D_ROMA_FEAT_CACHE", "1") != "0":
+            fa = self._get_image_features(path_a, image_a)
+            fb = self._get_image_features(path_b, image_b)
+            preds = self._match_from_cached_features(fa, fb)
+        else:
+            with torch.inference_mode():
+                preds = self._model.match(str(path_a), str(path_b))
         if mask_a is not None or mask_b is not None:
             preds = self._apply_source_masks_to_preds(
                 preds, mask_a, mask_b, float(mask_min_fg_alpha)
@@ -791,30 +965,79 @@ class MemfofTemporalBackend:
         self.device = device
         self.checkpoint = str(checkpoint)
         self.max_side = int(max_side)
-        self._model = MEMFOF.from_pretrained(self.checkpoint).eval().to(device)
+        # Skip redundant torchvision ImageNet ResNet-34 download for the pinned default checkpoint.
+        if self.checkpoint == MEMFOF_DEFAULT_CHECKPOINT:
+            self._model = MEMFOF.from_pretrained(
+                self.checkpoint,
+                revision="6c6c9aa3ad64f93aee8efbc2f7a6e4535814ee96",
+                backbone_weights=None,
+                strict=True,
+            ).eval().to(device)
+        else:
+            self._model = MEMFOF.from_pretrained(self.checkpoint).eval().to(device)
         self.name = f"memfof[{self.checkpoint.rsplit('/', 1)[-1]}]"
+
+    def prepare_triplet(
+        self, image_prev: np.ndarray, image_t: np.ndarray, image_next: np.ndarray,
+        small_cache: dict | None = None, keys: tuple | None = None,
+    ):
+        """CPU half of triplet_flows: resize, pad and stack the three frames.
+        Optional small_cache (keyed by keys[i]) reuses resized frames across overlapping
+        triplets with identical pixels."""
+        H, W = image_t.shape[:2]
+        scale = min(1.0, float(self.max_side) / float(max(H, W)))
+        w, h = int(round(W * scale)), int(round(H * scale))
+        hp, wp = (h + 31) // 32 * 32, (w + 31) // 32 * 32
+        ims = (image_prev, image_t, image_next)
+        # Stage uint8 frames on CPU and convert to float32 on the device (exact cast).
+        stack_dtype = np.uint8 if all(im.dtype == np.uint8 for im in ims) else np.float32
+        stack = np.zeros((3, hp, wp, 3), stack_dtype)
+        for i, im in enumerate(ims):
+            key = None if (small_cache is None or keys is None) else (keys[i], w, h)
+            if key is not None and key in small_cache:
+                small = small_cache[key]
+            else:
+                small = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA) if scale < 1.0 else im
+                if key is not None:
+                    small_cache[key] = small
+            stack[i, :h, :w] = small
+            stack[i, h:, :w] = small[-1:]
+            stack[i, :, w:] = stack[i, :, w - 1:w]
+        return stack, h, w, scale
+
+    def run_prepared_fmaps(self, prepared, fmaps_in):
+        """run_prepared with MEMFOF's feature-map cache: fmaps_in is a list of three entries, each a
+        feature map from an earlier call for the same frame, or None. Returns the flows as
+        run_prepared does, and the three feature maps this call used."""
+        stack, h, w, scale = prepared
+        inp = torch.from_numpy(stack).to(self.device).float().permute(0, 3, 1, 2).unsqueeze(0)
+        use_bf16 = str(self.device).startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+        with torch.inference_mode(), ctx:
+            out = self._model(inp, fmap_cache=list(fmaps_in))
+            bwd, fwd = out["flow"][-1].unbind(dim=1)
+        bwd = bwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
+        fwd = fwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
+        return (bwd, fwd, scale), out["fmap_cache"]
+
+    def run_prepared(self, prepared) -> tuple[np.ndarray, np.ndarray, float]:
+        """GPU half of triplet_flows."""
+        stack, h, w, scale = prepared
+        inp = torch.from_numpy(stack).to(self.device).float().permute(0, 3, 1, 2).unsqueeze(0)
+        use_bf16 = str(self.device).startswith("cuda") and torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else nullcontext()
+        with torch.inference_mode(), ctx:
+            bwd, fwd = self._model(inp)["flow"][-1].unbind(dim=1)
+        bwd = bwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
+        fwd = fwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
+        return bwd, fwd, scale
 
     def triplet_flows(
         self, image_prev: np.ndarray, image_t: np.ndarray, image_next: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """Backward and forward flow of the middle frame ([2,h,w] float16) and the
         full->reduced scale."""
-        H, W = image_t.shape[:2]
-        scale = min(1.0, float(self.max_side) / float(max(H, W)))
-        w, h = int(round(W * scale)), int(round(H * scale))
-        hp, wp = (h + 31) // 32 * 32, (w + 31) // 32 * 32
-        stack = np.zeros((3, hp, wp, 3), np.float32)
-        for i, im in enumerate((image_prev, image_t, image_next)):
-            small = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA) if scale < 1.0 else im
-            stack[i, :h, :w] = small
-            stack[i, h:, :w] = small[-1:]
-            stack[i, :, w:] = stack[i, :, w - 1:w]
-        inp = torch.from_numpy(stack).permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
-        with torch.inference_mode():
-            bwd, fwd = self._model(inp)["flow"][-1].unbind(dim=1)
-        bwd = bwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
-        fwd = fwd[0, :, :h, :w].float().cpu().numpy().astype(np.float16)
-        return bwd, fwd, scale
+        return self.run_prepared(self.prepare_triplet(image_prev, image_t, image_next))
 
     @staticmethod
     def make_dense(flow: np.ndarray, scale: float, h: int, w: int) -> DenseMatch:

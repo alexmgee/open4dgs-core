@@ -25,9 +25,11 @@ Static rows (``is_static``) are left untouched.
 """
 from __future__ import annotations
 
-import warnings
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import os
 from typing import Callable, Dict, Tuple
+import warnings
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -59,7 +61,8 @@ def keyframe_spacing(positions: np.ndarray, n_points: int) -> float:
     n = len(positions)
     if n < 2:
         return 0.0
-    d = cKDTree(positions).query(positions, k=2)[0][:, 1]
+    _w = max(1, min(16, os.cpu_count() or 1)) if os.environ.get("O4D_FAST_BUDGET", "1") != "0" else 1
+    d = cKDTree(positions).query(positions, k=2, workers=_w)[0][:, 1]
     return float(np.median(d)) * float(np.sqrt(max(1.0, n / max(int(n_points), 1))))
 
 
@@ -74,7 +77,10 @@ def neighbourhood_speed(
     if n == 0:
         return np.zeros(0, np.float64)
     k = int(min(knn + 1, n))
-    nn = cKDTree(positions).query(positions, k=k)[1].reshape(n, k)
+    _w = max(1, min(16, os.cpu_count() or 1)) if os.environ.get("O4D_FAST_BUDGET", "1") != "0" else 1
+    nn = cKDTree(positions).query(positions, k=k, workers=_w)[1].reshape(n, k)
+    if np.asarray(has_velocity, bool).all():
+        return np.median(np.asarray(speed, np.float64)[nn], axis=1)
     s = np.where(has_velocity, speed, np.nan)[nn]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN neighbourhoods
@@ -105,35 +111,121 @@ def motion_budget_select(
     keep = [np.nonzero(is_static)[0]]
     per_kf = []
     dyn = ~is_static
-    for kf in np.unique(source_frames[dyn]):
-        rows = np.nonzero(dyn & (source_frames == kf))[0]
-        pos = positions[rows]
-        spacing = keyframe_spacing(pos, int(params.spacing_points) or len(rows))
-        med = neighbourhood_speed(pos, speed_per_frame[rows], has_velocity[rows], params.knn)
-        moving = med >= float(params.min_speed_spacings) * spacing if spacing > 0 else np.zeros(len(rows), bool)
-        kept_kf = []
-        for mask, quota in ((moving, int(params.moving_per_frame)), (~moving, int(params.still_per_frame))):
-            cls = rows[mask]
-            if len(cls) == 0:
-                continue
-            if quota <= 0 or len(cls) <= quota:                # 0 = no cap
-                kept_kf.append(cls)
-                continue
-            sel = cls[np.asarray(thin_fn(positions[cls], colors[cls], priorities[cls], quota), np.int64)]
-            if len(sel) > quota:
-                # Voxel thinning stops at its max voxel (e.g. near-planar clouds);
-                # enforce the quota, keeping higher-priority rows first.
-                order = np.lexsort((rng.random(len(sel)), -np.asarray(priorities)[sel]))
-                sel = sel[order[:quota]]
-            kept_kf.append(sel)
-        kept_kf = np.concatenate(kept_kf) if kept_kf else np.zeros(0, np.int64)
-        keep.append(kept_kf)
-        n_mov_kept = int(np.isin(kept_kf, rows[moving]).sum())
-        per_kf.append({
-            "keyframe": int(kf), "rows_in": int(len(rows)), "moving_in": int(moving.sum()),
-            "moving_kept": n_mov_kept, "still_kept": int(len(kept_kf) - n_mov_kept),
-            "spacing": spacing,
-        })
+    _fast_mb = os.environ.get("O4D_FAST_BUDGET", "1") != "0"
+    _mb_workers = max(1, min(16, os.cpu_count() or 1)) if _fast_mb else 1
+    kfs = np.unique(source_frames[dyn])
+
+    if _fast_mb:
+        # Build one cKDTree per keyframe with multi-threaded queries, fast np.median
+        # when all rows are tracked, and parallel voxel thinning with sequential RNG tie-breaks.
+        def _prep_kf(kf):
+            rows = np.nonzero(dyn & (source_frames == kf))[0]
+            pos = positions[rows]
+            n = len(pos)
+            n_pts = int(params.spacing_points) or n
+            if n == 0:
+                spacing = 0.0
+                med = np.zeros(0, np.float64)
+            elif n == 1:
+                spacing = 0.0
+                med = np.where(has_velocity[rows], speed_per_frame[rows], 0.0)
+            else:
+                k_nn = int(min(params.knn + 1, n))
+                k_q = max(2, k_nn)
+                dists, nn_idx = cKDTree(pos).query(pos, k=k_q, workers=_mb_workers)
+                spacing = float(np.median(dists[:, 1])) * float(np.sqrt(max(1.0, n / max(int(n_pts), 1))))
+                nn = nn_idx[:, :k_nn].reshape(n, k_nn)
+                hv = has_velocity[rows]
+                sp = speed_per_frame[rows]
+                if hv.all():
+                    med = np.median(sp[nn], axis=1)
+                else:
+                    s = np.where(hv, sp, np.nan)[nn]
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        med = np.nanmedian(s, axis=1)
+                    med = np.nan_to_num(med, nan=0.0)
+            moving = med >= float(params.min_speed_spacings) * spacing if spacing > 0 else np.zeros(n, bool)
+            return int(kf), rows, spacing, moving
+
+        kf_prepped = [_prep_kf(kf) for kf in kfs]
+        thin_jobs = []
+        for idx_k, (kf, rows, spacing, moving) in enumerate(kf_prepped):
+            for slot, (mask, quota) in enumerate(((moving, int(params.moving_per_frame)), (~moving, int(params.still_per_frame)))):
+                cls = rows[mask]
+                if len(cls) > 0 and quota > 0 and len(cls) > quota:
+                    thin_jobs.append((idx_k, slot, cls, quota))
+
+        thin_results: Dict[Tuple[int, int], np.ndarray] = {}
+        if thin_jobs:
+            def _do_thin(job):
+                idx_k, slot, cls, quota = job
+                sel = cls[np.asarray(thin_fn(positions[cls], colors[cls], priorities[cls], quota), np.int64)]
+                return (idx_k, slot), sel
+
+            n_tw = min(_mb_workers, len(thin_jobs))
+            if n_tw > 1:
+                with ThreadPoolExecutor(max_workers=n_tw) as ex:
+                    for k_slot, sel in ex.map(_do_thin, thin_jobs):
+                        thin_results[k_slot] = sel
+            else:
+                for job in thin_jobs:
+                    k_slot, sel = _do_thin(job)
+                    thin_results[k_slot] = sel
+
+        pri_arr = np.asarray(priorities)
+        for idx_k, (kf, rows, spacing, moving) in enumerate(kf_prepped):
+            kept_kf = []
+            for slot, (mask, quota) in enumerate(((moving, int(params.moving_per_frame)), (~moving, int(params.still_per_frame)))):
+                cls = rows[mask]
+                if len(cls) == 0:
+                    continue
+                if quota <= 0 or len(cls) <= quota:
+                    kept_kf.append(cls)
+                    continue
+                sel = thin_results[(idx_k, slot)]
+                if len(sel) > quota:
+                    order = np.lexsort((rng.random(len(sel)), -pri_arr[sel]))
+                    sel = sel[order[:quota]]
+                kept_kf.append(sel)
+            kept_kf = np.concatenate(kept_kf) if kept_kf else np.zeros(0, np.int64)
+            keep.append(kept_kf)
+            n_mov_kept = int(np.isin(kept_kf, rows[moving]).sum())
+            per_kf.append({
+                "keyframe": int(kf), "rows_in": int(len(rows)), "moving_in": int(moving.sum()),
+                "moving_kept": n_mov_kept, "still_kept": int(len(kept_kf) - n_mov_kept),
+                "spacing": spacing,
+            })
+    else:
+        for kf in kfs:
+            rows = np.nonzero(dyn & (source_frames == kf))[0]
+            pos = positions[rows]
+            spacing = keyframe_spacing(pos, int(params.spacing_points) or len(rows))
+            med = neighbourhood_speed(pos, speed_per_frame[rows], has_velocity[rows], params.knn)
+            moving = med >= float(params.min_speed_spacings) * spacing if spacing > 0 else np.zeros(len(rows), bool)
+            kept_kf = []
+            for mask, quota in ((moving, int(params.moving_per_frame)), (~moving, int(params.still_per_frame))):
+                cls = rows[mask]
+                if len(cls) == 0:
+                    continue
+                if quota <= 0 or len(cls) <= quota:                # 0 = no cap
+                    kept_kf.append(cls)
+                    continue
+                sel = cls[np.asarray(thin_fn(positions[cls], colors[cls], priorities[cls], quota), np.int64)]
+                if len(sel) > quota:
+                    # Voxel thinning stops at its max voxel (e.g. near-planar clouds);
+                    # enforce the quota, keeping higher-priority rows first.
+                    order = np.lexsort((rng.random(len(sel)), -np.asarray(priorities)[sel]))
+                    sel = sel[order[:quota]]
+                kept_kf.append(sel)
+            kept_kf = np.concatenate(kept_kf) if kept_kf else np.zeros(0, np.int64)
+            keep.append(kept_kf)
+            n_mov_kept = int(np.isin(kept_kf, rows[moving]).sum())
+            per_kf.append({
+                "keyframe": int(kf), "rows_in": int(len(rows)), "moving_in": int(moving.sum()),
+                "moving_kept": n_mov_kept, "still_kept": int(len(kept_kf) - n_mov_kept),
+                "spacing": spacing,
+            })
     keep_idx = np.sort(np.concatenate(keep).astype(np.int64))
     kept = np.array([p["moving_kept"] + p["still_kept"] for p in per_kf]) if per_kf else np.zeros(1)
     stats = {

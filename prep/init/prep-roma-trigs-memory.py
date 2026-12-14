@@ -734,10 +734,45 @@ class Camera:
         out[:, 1] = self._K[1, 1] * xy[:, 1] + self._K[1, 2]
         return out
 
-    def project_world_point(self, X_world: np.ndarray) -> Optional[np.ndarray]:
-        xcam = self.R @ X_world + self.t
-        if xcam[2] <= 1e-9:
+    @functools.cached_property
+    def _fast_proj_params(self) -> Optional[Tuple[float, ...]]:
+        """Closed-form Brown-Conrady params for non-fisheye COLMAP models."""
+        m = self.camera_model_name.upper()
+        if m == 'OPENCV_FISHEYE':
             return None
+        d_flat = self._D.reshape(-1)
+        if len(d_flat) > 8:
+            return None
+        K = self._K
+        vals = [float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])]
+        for idx in range(8):
+            vals.append(float(d_flat[idx]) if idx < len(d_flat) else 0.0)
+        return tuple(vals)
+
+    def _project_xcam(self, xcam: np.ndarray) -> Optional[np.ndarray]:
+        z = float(xcam[2])
+        if z <= 1e-9:
+            return None
+        fp = self._fast_proj_params if os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0' else None
+        if fp is not None:
+            fx, fy, cx, cy, k1, k2, p1, p2, k3, k4, k5, k6 = fp
+            inv_z = 1.0 / z
+            x = float(xcam[0]) * inv_z
+            y = float(xcam[1]) * inv_z
+            r2 = x * x + y * y
+            num = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+            den = 1.0 + r2 * (k4 + r2 * (k5 + r2 * k6))
+            if den == 0.0:
+                return None
+            radial = num / den
+            xy2 = 2.0 * x * y
+            xd = x * radial + p1 * xy2 + p2 * (r2 + 2.0 * x * x)
+            yd = y * radial + p1 * (r2 + 2.0 * y * y) + p2 * xy2
+            u = fx * xd + cx
+            v = fy * yd + cy
+            if not (math.isfinite(u) and math.isfinite(v)):
+                return None
+            return np.array([u, v], dtype=np.float64)
         obj = xcam.reshape(1, 1, 3).astype(np.float64)
         zero_rvec = np.zeros((3, 1), dtype=np.float64)
         zero_tvec = np.zeros((3, 1), dtype=np.float64)
@@ -757,6 +792,10 @@ class Camera:
         if not np.all(np.isfinite(uv)):
             return None
         return uv
+
+    def project_world_point(self, X_world: np.ndarray) -> Optional[np.ndarray]:
+        xcam = self.R @ X_world + self.t
+        return self._project_xcam(xcam)
 
     def project_world_points_batch(
         self, Xs_world: np.ndarray
@@ -832,6 +871,8 @@ class Observation:
     uv_canon: Optional[np.ndarray] = None
     # Local image motion magnitude in px per video frame (0 when unknown).
     flow_px: float = 0.0
+    # Optional pre-unprojected normalized ray [x, y].
+    uv_ray: Optional[np.ndarray] = None
 
 
 def observation_geom_uv(obs: Observation) -> np.ndarray:
@@ -845,28 +886,41 @@ def observation_geom_uv(obs: Observation) -> np.ndarray:
 
 class UnionFind:
     def __init__(self, n: int):
-        self.parent = np.arange(n, dtype=np.int64)
-        self.rank = np.zeros(n, dtype=np.int8)
+        # Native Python lists avoid per-element np.int64 boxing overhead.
+        self.parent = list(range(n))
+        self.rank = [0] * n
 
     def find(self, x: int) -> int:
         parent = self.parent
         while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
+            p = parent[x]
+            gp = parent[p]
+            parent[x] = gp
+            x = gp
         return x
 
     def union(self, a: int, b: int) -> None:
-        ra = self.find(a)
-        rb = self.find(b)
+        parent = self.parent
+        ra = a
+        while parent[ra] != ra:
+            p = parent[ra]
+            parent[ra] = parent[p]
+            ra = parent[ra]
+        rb = b
+        while parent[rb] != rb:
+            p = parent[rb]
+            parent[rb] = parent[p]
+            rb = parent[rb]
         if ra == rb:
             return
-        if self.rank[ra] < self.rank[rb]:
-            self.parent[ra] = rb
-        elif self.rank[ra] > self.rank[rb]:
-            self.parent[rb] = ra
+        rank = self.rank
+        if rank[ra] < rank[rb]:
+            parent[ra] = rb
+        elif rank[ra] > rank[rb]:
+            parent[rb] = ra
         else:
-            self.parent[rb] = ra
-            self.rank[ra] += 1
+            parent[rb] = ra
+            rank[ra] += 1
 
 
 # ---------------------------------------------------------------------------
@@ -981,7 +1035,7 @@ def load_frame_images(
             raise FileNotFoundError(f'Missing image for frame {frame_idx}: {p}')
         return np.asarray(Image.open(p).convert('RGB'), dtype=np.uint8)
 
-    n_workers = min(len(cameras), 8)
+    n_workers = min(len(cameras), max(8, min(16, os.cpu_count() or 8)))
     with ThreadPoolExecutor(max_workers=n_workers) as ex:
         images = list(ex.map(_load, paths))
     return paths, images
@@ -1550,57 +1604,128 @@ def build_multiview_components(
     same_camera_merge_px: float,
 ) -> List[List[Observation]]:
     observations: List[Observation] = []
-    pair_edges: List[Tuple[int, int]] = []
     obs_ids_per_camera: Dict[int, List[int]] = {}
+    obs_uv_chunks_per_camera: Dict[int, List[np.ndarray]] = {}
+    obs_append = observations.append
     for cam_a, cam_b, kpts_a, kpts_b, canon_a, canon_b, flow_a, flow_b in pair_matches:
-        for k in range(len(kpts_a)):
-            id_a = len(observations)
-            observations.append(Observation(
-                cam_idx=cam_a,
-                uv=kpts_a[k].astype(np.float64),
-                uv_canon=None if canon_a is None else canon_a[k].astype(np.float64),
-                flow_px=0.0 if flow_a is None else float(flow_a[k]),
-            ))
-            id_b = len(observations)
-            observations.append(Observation(
-                cam_idx=cam_b,
-                uv=kpts_b[k].astype(np.float64),
-                uv_canon=None if canon_b is None else canon_b[k].astype(np.float64),
-                flow_px=0.0 if flow_b is None else float(flow_b[k]),
-            ))
-            pair_edges.append((id_a, id_b))
-            obs_ids_per_camera.setdefault(cam_a, []).append(id_a)
-            obs_ids_per_camera.setdefault(cam_b, []).append(id_b)
-    if not observations:
-        return []
-    uf = UnionFind(len(observations))
-    for a, b in pair_edges:
-        uf.union(a, b)
-    radius_sq = float(same_camera_merge_px) ** 2
-    for cam_idx, obs_ids in obs_ids_per_camera.items():
-        if len(obs_ids) < 2:
+        m = len(kpts_a)
+        if m == 0:
             continue
-        uv = np.stack([observations[i].uv for i in obs_ids], axis=0)
-        tree = cKDTree(uv)
-        for i, j in tree.query_pairs(float(same_camera_merge_px)):
-            da = uv[i] - uv[j]
-            if float(da @ da) <= radius_sq:
-                uf.union(obs_ids[i], obs_ids[j])
+        ka = np.asarray(kpts_a, dtype=np.float64)
+        kb = np.asarray(kpts_b, dtype=np.float64)
+        ca = None if canon_a is None else np.asarray(canon_a, dtype=np.float64)
+        cb = None if canon_b is None else np.asarray(canon_b, dtype=np.float64)
+        fa = None if flow_a is None else np.asarray(flow_a, dtype=np.float64).tolist()
+        fb = None if flow_b is None else np.asarray(flow_b, dtype=np.float64).tolist()
+        base_id = len(observations)
+        ids_a = obs_ids_per_camera.get(cam_a)
+        if ids_a is None:
+            ids_a = []
+            obs_ids_per_camera[cam_a] = ids_a
+            obs_uv_chunks_per_camera[cam_a] = []
+        ids_b = obs_ids_per_camera.get(cam_b)
+        if ids_b is None:
+            ids_b = []
+            obs_ids_per_camera[cam_b] = ids_b
+            obs_uv_chunks_per_camera[cam_b] = []
+        obs_uv_chunks_per_camera[cam_a].append(ka)
+        obs_uv_chunks_per_camera[cam_b].append(kb)
+        ids_a.extend(range(base_id, base_id + 2 * m, 2))
+        ids_b.extend(range(base_id + 1, base_id + 2 * m, 2))
+        for k in range(m):
+            obs_append(Observation(
+                cam_idx=cam_a,
+                uv=ka[k],
+                uv_canon=None if ca is None else ca[k],
+                flow_px=0.0 if fa is None else fa[k],
+            ))
+            obs_append(Observation(
+                cam_idx=cam_b,
+                uv=kb[k],
+                uv_canon=None if cb is None else cb[k],
+                flow_px=0.0 if fb is None else fb[k],
+            ))
+    n_obs = len(observations)
+    if n_obs == 0:
+        return []
+    uf = UnionFind(n_obs)
+    # Pair edges are always (2*k, 2*k+1): initialize them in O(N) without find/union overhead.
+    parent = uf.parent
+    rank = uf.rank
+    for a in range(0, n_obs, 2):
+        parent[a + 1] = a
+        rank[a] = 1
+    merge_r = float(same_camera_merge_px)
+    radius_sq = merge_r * merge_r
+
+    def _cam_merge_pairs(cam_idx: int):
+        obs_ids = obs_ids_per_camera[cam_idx]
+        if len(obs_ids) < 2:
+            return obs_ids, None
+        uv = np.concatenate(obs_uv_chunks_per_camera[cam_idx], axis=0)
+        p_arr = cKDTree(uv).query_pairs(merge_r, output_type='ndarray')
+        if len(p_arr) == 0:
+            return obs_ids, None
+        diff = uv[p_arr[:, 0]] - uv[p_arr[:, 1]]
+        ok = (diff[:, 0] * diff[:, 0] + diff[:, 1] * diff[:, 1]) <= radius_sq
+        p_ok = p_arr[ok]
+        return obs_ids, p_ok.tolist() if len(p_ok) else None
+
+    cam_keys = list(obs_ids_per_camera.keys())
+    n_cw = min(_kdtree_workers(), len(cam_keys))
+    if n_cw > 1 and os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0':
+        with ThreadPoolExecutor(max_workers=n_cw) as ex:
+            cam_merges = list(ex.map(_cam_merge_pairs, cam_keys))
+    else:
+        cam_merges = [_cam_merge_pairs(c) for c in cam_keys]
+
+    uf_union = uf.union
+    for obs_ids, pairs_list in cam_merges:
+        if pairs_list:
+            for i, j in pairs_list:
+                uf_union(obs_ids[i], obs_ids[j])
+
     components: Dict[int, List[Observation]] = {}
+    uf_find = uf.find
     for idx, obs in enumerate(observations):
-        root = uf.find(idx)
-        components.setdefault(root, []).append(obs)
+        root = uf_find(idx)
+        comp = components.get(root)
+        if comp is None:
+            components[root] = [obs]
+        else:
+            comp.append(obs)
     return list(components.values())
 
 
 def average_observations_per_camera(
     component: Sequence[Observation],
 ) -> List[Observation]:
+    if len(component) == 2 and component[0].cam_idx != component[1].cam_idx:
+        o0, o1 = component[0], component[1]
+        return [
+            Observation(cam_idx=o0.cam_idx, uv=o0.uv, uv_canon=o0.uv_canon, flow_px=float(o0.flow_px)),
+            Observation(cam_idx=o1.cam_idx, uv=o1.uv, uv_canon=o1.uv_canon, flow_px=float(o1.flow_px)),
+        ]
     grouped: Dict[int, List[Observation]] = {}
     for obs in component:
-        grouped.setdefault(obs.cam_idx, []).append(obs)
+        lst = grouped.get(obs.cam_idx)
+        if lst is None:
+            grouped[obs.cam_idx] = [obs]
+        else:
+            lst.append(obs)
     reduced: List[Observation] = []
     for cam_idx, obs_list in grouped.items():
+        if len(obs_list) == 1:
+            o0 = obs_list[0]
+            reduced.append(
+                Observation(
+                    cam_idx=cam_idx,
+                    uv=o0.uv,
+                    uv_canon=o0.uv_canon,
+                    flow_px=float(o0.flow_px),
+                )
+            )
+            continue
         uv = np.mean(np.stack([o.uv for o in obs_list], axis=0), axis=0)
         any_canon = any(o.uv_canon is not None for o in obs_list)
         uv_canon = (
@@ -1729,20 +1854,26 @@ def solve_camera_offsets(
         print(f"  cam {ci:2d} ({cam.folder}): {delta[ci]/fps*1000:+.3f} ms ({delta[ci]:+.3f} frame)")
     return {f"{int(cam.folder):04d}": float(delta[ci] / fps) for ci, cam in enumerate(cameras)}
 
+def _kdtree_workers() -> int:
+    if os.environ.get('O4D_FAST_CPU_GEOM', '1') == '0':
+        return 1
+    return max(1, min(16, int(os.environ.get('O4D_KDTREE_WORKERS', str(os.cpu_count() or 1)))))
+
+
 def triangulate_multiview_dlt(
     observations: Sequence[Observation], cameras: Sequence[Camera]
 ) -> Optional[np.ndarray]:
-    if len(observations) < 2:
+    n_obs = len(observations)
+    if n_obs < 2:
         return None
-    A_rows = []
-    for obs in observations:
+    A = np.empty((2 * n_obs, 4), dtype=np.float64)
+    for i, obs in enumerate(observations):
         cam = cameras[obs.cam_idx]
-        uv_cam = cam.unproject_image_points(obs.uv.reshape(1, 2))[0]
+        uv_cam = obs.uv_ray if obs.uv_ray is not None else cam.unproject_image_points(obs.uv.reshape(1, 2))[0]
         P = cam.extrinsic   # cached_property — no reallocation
         u, v = float(uv_cam[0]), float(uv_cam[1])
-        A_rows.append(u * P[2] - P[0])
-        A_rows.append(v * P[2] - P[1])
-    A = np.stack(A_rows, axis=0)
+        A[2 * i] = u * P[2] - P[0]
+        A[2 * i + 1] = v * P[2] - P[1]
     # full_matrices=False skips the large [2*N, 2*N] U matrix we never use.
     _, _, vt = np.linalg.svd(A, full_matrices=False)
     Xh = vt[-1]
@@ -1760,8 +1891,22 @@ def compute_triangulation_angle_deg(
     cameras: Sequence[Camera],
 ) -> float:
     """Largest angle between any two viewing rays to X."""
-    if len(observations) < 2:
+    n_obs = len(observations)
+    if n_obs < 2:
         return 0.0
+    if n_obs == 2:
+        d0 = X - cameras[observations[0].cam_idx].center_world
+        d1 = X - cameras[observations[1].cam_idx].center_world
+        n0 = float(math.sqrt(d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]))
+        n1 = float(math.sqrt(d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2]))
+        if n0 < 1e-9 or n1 < 1e-9:
+            return 0.0
+        cos_v = float((d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]) / (n0 * n1))
+        if cos_v < -1.0:
+            cos_v = -1.0
+        elif cos_v > 1.0:
+            cos_v = 1.0
+        return math.degrees(math.acos(cos_v))
     rays = []
     for obs in observations:
         cam = cameras[obs.cam_idx]
@@ -1784,18 +1929,21 @@ def compute_reprojection_errors(
     observations: Sequence[Observation],
     cameras: Sequence[Camera],
 ) -> Tuple[np.ndarray, np.ndarray]:
-    errors = []
-    depths = []
-    for obs in observations:
+    n_obs = len(observations)
+    errors = np.empty((n_obs,), dtype=np.float64)
+    depths = np.empty((n_obs,), dtype=np.float64)
+    for i, obs in enumerate(observations):
         cam = cameras[obs.cam_idx]
         xcam = cam.R @ X + cam.t
-        depths.append(float(xcam[2]))
-        uv = cam.project_world_point(X)
+        depths[i] = float(xcam[2])
+        uv = cam._project_xcam(xcam)
         if uv is None:
-            errors.append(np.inf)
+            errors[i] = np.inf
         else:
-            errors.append(float(np.linalg.norm(uv - obs.uv)))
-    return np.asarray(errors, dtype=np.float64), np.asarray(depths, dtype=np.float64)
+            du = float(uv[0] - obs.uv[0])
+            dv = float(uv[1] - obs.uv[1])
+            errors[i] = math.hypot(du, dv)
+    return errors, depths
 
 
 # ---------------------------------------------------------------------------
@@ -1867,6 +2015,73 @@ def _batch_compute_colors(
     # Group all (point_index, uv) pairs by camera.
     cam_pt_indices: Dict[int, List[int]] = {}
     cam_uvs: Dict[int, List[np.ndarray]] = {}
+
+    if os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0':
+        # Flat-buffer scatter/gather preserving exact per-camera observation order.
+        counts = np.empty(n, dtype=np.int64)
+        for pt_idx, obs_list in enumerate(obs_lists):
+            counts[pt_idx] = len(obs_list)
+            for cam_idx, uv in obs_list:
+                pl = cam_pt_indices.get(cam_idx)
+                if pl is None:
+                    cam_pt_indices[cam_idx] = [pt_idx]
+                    cam_uvs[cam_idx] = [uv]
+                else:
+                    pl.append(pt_idx)
+                    cam_uvs[cam_idx].append(uv)
+        total_e = int(counts.sum())
+        if total_e == 0:
+            return np.zeros((n, 3), dtype=np.float32)
+        starts = np.empty(n, dtype=np.int64)
+        starts[0] = 0
+        if n > 1:
+            np.cumsum(counts[:-1], out=starts[1:])
+        cur = starts.copy()
+        flat_cols = np.empty((total_e, 3), dtype=np.float32)
+        for cam_idx, pt_idx_list in cam_pt_indices.items():
+            pt_arr = np.asarray(pt_idx_list, dtype=np.int64)
+            uvs_arr = np.asarray(cam_uvs[cam_idx], dtype=np.float32)
+            cols = bilinear_sample_rgb_batch(images[cam_idx], uvs_arr).astype(np.float32)
+            # Check for rare duplicate camera entries within a single point.
+            if len(pt_arr) == len(np.unique(pt_arr)):
+                dst = cur[pt_arr]
+                cur[pt_arr] = dst + 1
+                flat_cols[dst] = cols
+            else:
+                for p_i, col in zip(pt_idx_list, cols):
+                    d_i = int(cur[p_i])
+                    cur[p_i] = d_i + 1
+                    flat_cols[d_i] = col
+
+        out = np.zeros((n, 3), dtype=np.float32)
+        for k_val in np.unique(counts):
+            k = int(k_val)
+            if k <= 0:
+                continue
+            idx_arr = np.flatnonzero(counts == k)
+            if k == 1:
+                out[idx_arr] = flat_cols[starts[idx_arr]]
+                continue
+            idx_2d = starts[idx_arr, None] + np.arange(k, dtype=np.int64)[None, :]
+            arr = flat_cols[idx_2d]  # [M, k, 3]
+            if mode == 'mean':
+                out[idx_arr] = arr.mean(axis=1)
+            elif mode == 'median':
+                out[idx_arr] = np.median(arr, axis=1)
+            elif mode == 'medoid':
+                med = np.median(arr, axis=1)
+                d2 = np.sum((arr - med[:, None, :]) ** 2, axis=2)
+                best = np.argmin(d2, axis=1)
+                out[idx_arr] = arr[np.arange(len(idx_arr)), best]
+            elif mode == 'trimmed-mean':
+                med = np.median(arr, axis=1)
+                d2 = np.sum((arr - med[:, None, :]) ** 2, axis=2)
+                drop = int(round(float(trim_frac) * k))
+                keep_n = max(1, k - drop)
+                order = np.argsort(d2, axis=1)[:, :keep_n]
+                gathered = arr[np.arange(len(idx_arr))[:, None], order]
+                out[idx_arr] = gathered.mean(axis=1)
+        return np.clip(out, 0.0, 1.0).astype(np.float32)
 
     for pt_idx, obs_list in enumerate(obs_lists):
         for cam_idx, uv in obs_list:
@@ -1985,7 +2200,7 @@ def load_frame_images_for_camera_frames(
             )
         return np.asarray(Image.open(p).convert('RGB'), dtype=np.uint8)
 
-    n_workers = min(len(cameras), 8)
+    n_workers = min(len(cameras), max(8, min(16, os.cpu_count() or 8)))
     with ThreadPoolExecutor(max_workers=n_workers) as ex:
         images = list(ex.map(_load, list(enumerate(paths))))
     return paths, images
@@ -2792,7 +3007,7 @@ def filter_two_view_by_three_view_core(
 
         tree = cKDTree(endpoint)
         # query includes the row itself at column zero.
-        dists, _ = tree.query(endpoint, k=k + 1)
+        dists, _ = tree.query(endpoint, k=k + 1, workers=_kdtree_workers())
         kth = np.asarray(dists[:, k], dtype=np.float64)
         calibration = kth[trusted & np.isfinite(kth) & (kth > 1e-12)]
         if len(calibration) == 0:
@@ -3043,6 +3258,465 @@ def _write_spatial_audit(
         json.dumps(report, indent=2) + '\n', encoding='utf-8'
     )
     return report
+
+
+# Per-component decision of reconstruct_frame_cloud (unchanged arithmetic) for parallel workers.
+# Codes: 0 min_views, 1 triangulation failed, 2 outside bounds, 3 negative depth,
+# 4 reprojection, 5 triangulation angle, 6 accepted.
+_GEOM_STATE: Optional[dict] = None
+
+
+def _prewarm_camera_caches(cameras: Sequence[Camera]) -> None:
+    """Populate cached camera matrices before worker fan-out (skips minimal test doubles)."""
+    for cam in cameras:
+        for attr in ('extrinsic', 'center_world', '_K', '_D', '_fast_proj_params'):
+            if hasattr(cam, attr):
+                getattr(cam, attr)
+
+
+def _build_fast_cam_tables(cameras: Sequence[Camera]) -> Optional[Dict[str, np.ndarray]]:
+    """Precompute compact [C, ...] float64 camera tables for batched DLT/reprojection/angle."""
+    if not cameras:
+        return None
+    required = ('_fast_proj_params', 'extrinsic', 'R', 't', 'center_world')
+    if not all(all(hasattr(c, attr) for attr in required) for c in cameras):
+        return None
+    fps = [c._fast_proj_params for c in cameras]
+    if any(fp is None for fp in fps):
+        return None
+    return {
+        'P': np.stack([c.extrinsic for c in cameras], axis=0).astype(np.float64, copy=False),
+        'R': np.stack([c.R for c in cameras], axis=0).astype(np.float64, copy=False),
+        't': np.stack([c.t for c in cameras], axis=0).astype(np.float64, copy=False),
+        'center': np.stack([c.center_world for c in cameras], axis=0).astype(np.float64, copy=False),
+        'fp': np.asarray(fps, dtype=np.float64),
+    }
+
+
+def _eval_endpoint_chunk(
+    cids: np.ndarray,           # [m, k] int32
+    uvs: np.ndarray,            # [m, k, 2] float64
+    rays: np.ndarray,           # [m, k, 2] float64
+    reproj_allow: np.ndarray,   # [m] float64
+    cam_tables: Dict[str, np.ndarray],
+    bnd_center: Optional[np.ndarray],
+    bnd_limit: float,
+    min_ang_deg: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized DLT + bounds + Brown-Conrady depth/reproj + angle for [m, k] points."""
+    m, k = cids.shape
+    P_b = cam_tables['P'][cids]  # [m, k, 3, 4]
+    A = np.empty((m, 2 * k, 4), dtype=np.float64)
+    A[:, 0::2, :] = rays[:, :, 0:1] * P_b[:, :, 2, :] - P_b[:, :, 0, :]
+    A[:, 1::2, :] = rays[:, :, 1:2] * P_b[:, :, 2, :] - P_b[:, :, 1, :]
+    _, _, vt = np.linalg.svd(A, full_matrices=False)
+    Xh = vt[:, -1, :]
+    denom = Xh[:, 3]
+    ok_tri = np.abs(denom) >= 1e-12
+    X = np.zeros((m, 3), dtype=np.float64)
+    if ok_tri.any():
+        X[ok_tri] = Xh[ok_tri, :3] / denom[ok_tri, None]
+        ok_tri &= np.all(np.isfinite(X), axis=1)
+
+    if bnd_center is not None:
+        ok_bnd = ok_tri & (np.linalg.norm(X - bnd_center[None, :], axis=1) <= bnd_limit)
+    else:
+        ok_bnd = ok_tri.copy()
+
+    xcam = np.einsum('mkij,mj->mki', cam_tables['R'][cids], X) + cam_tables['t'][cids]
+    depths = xcam[:, :, 2]
+    ok_depth = ok_bnd & np.all(depths > 0.0, axis=1)
+
+    safe_z = np.where(depths > 1e-9, depths, 1.0)
+    inv_z = 1.0 / safe_z
+    x = xcam[:, :, 0] * inv_z
+    y = xcam[:, :, 1] * inv_z
+    r2 = x * x + y * y
+    fp = cam_tables['fp'][cids]  # [m, k, 12]
+    num = 1.0 + r2 * (fp[:, :, 4] + r2 * (fp[:, :, 5] + r2 * fp[:, :, 8]))
+    den = 1.0 + r2 * (fp[:, :, 9] + r2 * (fp[:, :, 10] + r2 * fp[:, :, 11]))
+    valid_p = (depths > 1e-9) & (den != 0.0)
+    safe_den = np.where(valid_p, den, 1.0)
+    radial = np.where(valid_p, num / safe_den, np.nan)
+    xy2 = 2.0 * x * y
+    xd = x * radial + fp[:, :, 6] * xy2 + fp[:, :, 7] * (r2 + 2.0 * x * x)
+    yd = y * radial + fp[:, :, 6] * (r2 + 2.0 * y * y) + fp[:, :, 7] * xy2
+    u = fp[:, :, 0] * xd + fp[:, :, 2]
+    v = fp[:, :, 1] * yd + fp[:, :, 3]
+    valid_p &= np.isfinite(u) & np.isfinite(v)
+    err = np.where(valid_p, np.hypot(u - uvs[:, :, 0], v - uvs[:, :, 1]), np.inf)
+    ok_reproj = ok_depth & (err.mean(axis=1) <= reproj_allow)
+
+    if min_ang_deg > 0.0:
+        if k == 2:
+            d0 = X - cam_tables['center'][cids[:, 0]]
+            d1 = X - cam_tables['center'][cids[:, 1]]
+            n0 = np.sqrt(d0[:, 0] * d0[:, 0] + d0[:, 1] * d0[:, 1] + d0[:, 2] * d0[:, 2])
+            n1 = np.sqrt(d1[:, 0] * d1[:, 0] + d1[:, 1] * d1[:, 1] + d1[:, 2] * d1[:, 2])
+            valid_n = (n0 >= 1e-9) & (n1 >= 1e-9)
+            dot = d0[:, 0] * d1[:, 0] + d0[:, 1] * d1[:, 1] + d0[:, 2] * d1[:, 2]
+            cos_v = np.where(valid_n, np.clip(dot / np.where(valid_n, n0 * n1, 1.0), -1.0, 1.0), 1.0)
+            ang = np.where(valid_n, np.degrees(np.arccos(cos_v)), 0.0)
+        else:
+            d_all = X[:, None, :] - cam_tables['center'][cids]
+            norms = np.linalg.norm(d_all, axis=2)
+            valid_r = norms >= 1e-9
+            unit = np.where(valid_r[:, :, None], d_all / np.where(valid_r[:, :, None], norms[:, :, None], 1.0), 0.0)
+            cos_mat = np.clip(np.einsum('mki,mli->mkl', unit, unit), -1.0, 1.0)
+            pair_ok = valid_r[:, :, None] & valid_r[:, None, :]
+            eye = np.eye(k, dtype=bool)[None, :, :]
+            cos_mat = np.where(pair_ok & (~eye), cos_mat, 1.0)
+            min_cos = cos_mat.min(axis=(1, 2))
+            ang = np.where(valid_r.sum(axis=1) >= 2, np.degrees(np.arccos(min_cos)), 0.0)
+        ok_ang = ok_reproj & (ang >= min_ang_deg)
+    else:
+        ok_ang = ok_reproj.copy()
+    return X, ok_tri, ok_bnd, ok_depth, ok_reproj, ok_ang
+
+
+def _scene_bounds_params(
+    scene_meta: Optional[Dict[str, object]], scene_radius_mult: float
+) -> Tuple[Optional[np.ndarray], float]:
+    if scene_meta is None:
+        return None, 0.0
+    radius = float(scene_meta.get('scene_radius_p95', scene_meta.get('scene_radius_max', 0.0)))
+    if radius <= 0.0:
+        return None, 0.0
+    center = np.asarray(scene_meta.get('scene_center', [0.0, 0.0, 0.0]), dtype=np.float64)
+    return center, float(scene_radius_mult * radius)
+
+
+def _batch_component_outcomes(
+    avg_components: List[List[Observation]],
+    cameras: Sequence[Camera],
+    p: Dict[str, object],
+    cam_tables: Dict[str, np.ndarray],
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, int], Dict[str, int], Dict[str, int]]:
+    """Batched multi-threaded DLT/reprojection/angle check for reconstruct_frame_cloud."""
+    min_views = int(p['min_track_views'])
+    reproj_thr = float(p['reproj_thresh_px'])
+    m_slack = float(p['motion_slack'])
+    m_slack_max = float(p['motion_slack_max_px'])
+    min_ang = float(p['min_triangulation_angle_deg'])
+    bnd_center, bnd_limit = _scene_bounds_params(p['scene_meta'], float(p['scene_radius_mult']))
+
+    by_k: Dict[int, List[int]] = {}
+    for cid, obs in enumerate(avg_components):
+        k = len(obs)
+        by_k.setdefault(k, []).append(cid)
+
+    rej = {'min_views': 0, 'triang': 0, 'bounds': 0, 'depth': 0, 'reproj': 0, 'angle': 0}
+    support_hist: Dict[str, int] = {}
+    accepted_support_hist: Dict[str, int] = {}
+    acc_cid_parts: List[np.ndarray] = []
+    acc_X_parts: List[np.ndarray] = []
+
+    n_threads = max(1, min(8, int(os.environ.get('O4D_GEOM_THREADS', str(os.cpu_count() or 8)))))
+    chunk_sz = 16384
+
+    def _run_k(k: int, cid_list: List[int]):
+        cids_arr = np.asarray(cid_list, dtype=np.int64)
+        m = len(cid_list)
+        cam_ids = np.empty((m, k), dtype=np.int32)
+        uvs = np.empty((m, k, 2), dtype=np.float64)
+        rays = np.empty((m, k, 2), dtype=np.float64)
+        flows = np.empty((m, k), dtype=np.float64)
+        for row_i, cid in enumerate(cid_list):
+            obs_l = avg_components[cid]
+            for j in range(k):
+                o = obs_l[j]
+                cam_ids[row_i, j] = o.cam_idx
+                uvs[row_i, j] = observation_geom_uv(o)
+                rays[row_i, j] = o.uv_ray
+                flows[row_i, j] = o.flow_px
+        r_allow = reproj_thr + np.minimum(m_slack * flows.mean(axis=1), m_slack_max)
+        bounds = [(i, min(m, i + chunk_sz)) for i in range(0, m, chunk_sz)]
+        if n_threads > 1 and len(bounds) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_threads, len(bounds))) as ex:
+                parts = list(ex.map(
+                    lambda b: _eval_endpoint_chunk(
+                        cam_ids[b[0]:b[1]], uvs[b[0]:b[1]], rays[b[0]:b[1]], r_allow[b[0]:b[1]],
+                        cam_tables, bnd_center, bnd_limit, min_ang,
+                    ),
+                    bounds,
+                ))
+        else:
+            parts = [
+                _eval_endpoint_chunk(
+                    cam_ids[lo:hi], uvs[lo:hi], rays[lo:hi], r_allow[lo:hi],
+                    cam_tables, bnd_center, bnd_limit, min_ang,
+                )
+                for lo, hi in bounds
+            ]
+        X = np.concatenate([pt[0] for pt in parts], axis=0)
+        ok_tri = np.concatenate([pt[1] for pt in parts], axis=0)
+        ok_bnd = np.concatenate([pt[2] for pt in parts], axis=0)
+        ok_depth = np.concatenate([pt[3] for pt in parts], axis=0)
+        ok_reproj = np.concatenate([pt[4] for pt in parts], axis=0)
+        ok_ang = np.concatenate([pt[5] for pt in parts], axis=0)
+        rej['triang'] += int((~ok_tri).sum())
+        rej['bounds'] += int((ok_tri & ~ok_bnd).sum())
+        rej['depth'] += int((ok_bnd & ~ok_depth).sum())
+        rej['reproj'] += int((ok_depth & ~ok_reproj).sum())
+        rej['angle'] += int((ok_reproj & ~ok_ang).sum())
+        n_acc = int(ok_ang.sum())
+        if n_acc > 0:
+            accepted_support_hist[str(k)] = accepted_support_hist.get(str(k), 0) + n_acc
+            acc_cid_parts.append(cids_arr[ok_ang])
+            acc_X_parts.append(X[ok_ang].astype(np.float32))
+
+    for k in sorted(by_k.keys()):
+        cid_list = by_k[k]
+        support_hist[str(k)] = len(cid_list)
+        if k < min_views:
+            rej['min_views'] += len(cid_list)
+            continue
+        _run_k(k, cid_list)
+
+    if acc_cid_parts:
+        all_cids = np.concatenate(acc_cid_parts, axis=0)
+        all_X = np.concatenate(acc_X_parts, axis=0)
+        order = np.argsort(all_cids)
+        return all_cids[order], all_X[order], rej, support_hist, accepted_support_hist
+    return (
+        np.zeros((0,), dtype=np.int64),
+        np.zeros((0, 3), dtype=np.float32),
+        rej,
+        support_hist,
+        accepted_support_hist,
+    )
+
+
+def _batch_track_from_flat(
+    n_points: int,
+    bt_pt: List[np.ndarray],
+    bt_cam: List[np.ndarray],
+    bt_uvt: List[np.ndarray],
+    bt_uvn: List[np.ndarray],
+    bt_uvb: List[np.ndarray],
+    bt_fl: List[np.ndarray],
+    bt_rt: List[np.ndarray],
+    bt_rn: List[np.ndarray],
+    cam_tables: Dict[str, np.ndarray],
+    p: Dict[str, object],
+    need_obs_uv_tnext: bool,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[Dict[int, np.ndarray]], Dict[str, int]]:
+    """Flat-array batched multi-threaded temporal triangulation."""
+    rej = {'rej_no_warp': 0, 'rej_min_views': 0, 'rej_triangulation': 0,
+           'rej_bounds': 0, 'rej_reprojection': 0, 'rej_angle': 0}
+    if not bt_pt:
+        rej['rej_no_warp'] = int(n_points)
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.int32),
+            [],
+            rej,
+        )
+
+    all_pt = np.concatenate(bt_pt, axis=0)
+    order = np.argsort(all_pt, kind='mergesort')
+    all_pt = all_pt[order]
+    all_cam = np.concatenate(bt_cam, axis=0)[order]
+    all_uvt = np.concatenate(bt_uvt, axis=0)[order]
+    all_uvn = np.concatenate(bt_uvn, axis=0)[order]
+    all_uvb = np.concatenate(bt_uvb, axis=0)[order] if need_obs_uv_tnext else None
+    all_fl = np.concatenate(bt_fl, axis=0)[order]
+    all_rt = np.concatenate(bt_rt, axis=0)[order]
+    all_rn = np.concatenate(bt_rn, axis=0)[order]
+
+    counts = np.bincount(all_pt, minlength=n_points)
+    min_views = int(p['min_tracked_views'])
+    rej['rej_no_warp'] = int((counts == 0).sum())
+    rej['rej_min_views'] = int(((counts > 0) & (counts < min_views)).sum())
+
+    starts = np.empty(n_points, dtype=np.int64)
+    starts[0] = 0
+    if n_points > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+
+    reproj_thr = float(p['temporal_reproj_thresh_px'])
+    m_slack = float(p['motion_slack'])
+    m_slack_max = float(p['motion_slack_max_px'])
+    min_ang = float(p['min_triangulation_angle_deg'])
+    bnd_center, bnd_limit = _scene_bounds_params(p['scene_meta'], float(p['scene_radius_mult']))
+    n_threads = max(1, min(8, int(os.environ.get('O4D_GEOM_THREADS', str(os.cpu_count() or 8)))))
+    chunk_sz = 16384
+
+    acc_src_parts: List[np.ndarray] = []
+    acc_xt_parts: List[np.ndarray] = []
+    acc_xn_parts: List[np.ndarray] = []
+    acc_sup_parts: List[np.ndarray] = []
+
+    for k_val in np.unique(counts):
+        k = int(k_val)
+        if k < min_views:
+            continue
+        pts_k = np.flatnonzero(counts == k)
+        m = len(pts_k)
+        idx_2d = starts[pts_k, None] + np.arange(k, dtype=np.int64)[None, :]
+        cids = all_cam[idx_2d]       # [m, k]
+        uvt = all_uvt[idx_2d]        # [m, k, 2]
+        uvn = all_uvn[idx_2d]        # [m, k, 2]
+        rt = all_rt[idx_2d]          # [m, k, 2]
+        rn = all_rn[idx_2d]          # [m, k, 2]
+        fl = all_fl[idx_2d]          # [m, k]
+        r_allow = reproj_thr + np.minimum(m_slack * fl.mean(axis=1), m_slack_max)
+
+        bounds = [(i, min(m, i + chunk_sz)) for i in range(0, m, chunk_sz)]
+
+        def _do_chunk(b):
+            lo, hi = b
+            r1 = _eval_endpoint_chunk(
+                cids[lo:hi], uvt[lo:hi], rt[lo:hi], r_allow[lo:hi],
+                cam_tables, bnd_center, bnd_limit, min_ang,
+            )
+            r2 = _eval_endpoint_chunk(
+                cids[lo:hi], uvn[lo:hi], rn[lo:hi], r_allow[lo:hi],
+                cam_tables, bnd_center, bnd_limit, min_ang,
+            )
+            return r1, r2
+
+        if n_threads > 1 and len(bounds) > 1:
+            with ThreadPoolExecutor(max_workers=min(n_threads, len(bounds))) as ex:
+                parts = list(ex.map(_do_chunk, bounds))
+        else:
+            parts = [_do_chunk(b) for b in bounds]
+
+        Xt = np.concatenate([pt[0][0] for pt in parts], axis=0)
+        ok_tri_t = np.concatenate([pt[0][1] for pt in parts], axis=0)
+        ok_bnd_t = np.concatenate([pt[0][2] for pt in parts], axis=0)
+        ok_rep_t = np.concatenate([pt[0][4] for pt in parts], axis=0)
+        ok_ang_t = np.concatenate([pt[0][5] for pt in parts], axis=0)
+
+        Xn = np.concatenate([pt[1][0] for pt in parts], axis=0)
+        ok_tri_n = np.concatenate([pt[1][1] for pt in parts], axis=0)
+        ok_bnd_n = np.concatenate([pt[1][2] for pt in parts], axis=0)
+        ok_rep_n = np.concatenate([pt[1][4] for pt in parts], axis=0)
+        ok_ang_n = np.concatenate([pt[1][5] for pt in parts], axis=0)
+
+        # Match exact _track_outcome rejection precedence: triang -> bounds -> depth/reproj -> angle
+        ok_tri = ok_tri_t & ok_tri_n
+        ok_bnd = ok_tri & ok_bnd_t & ok_bnd_n
+        ok_rep = ok_bnd & ok_rep_t & ok_rep_n
+        ok_ang = ok_rep & ok_ang_t & ok_ang_n
+
+        rej['rej_triangulation'] += int((~ok_tri).sum())
+        rej['rej_bounds'] += int((ok_tri & ~ok_bnd).sum())
+        rej['rej_reprojection'] += int((ok_bnd & ~ok_rep).sum())
+        rej['rej_angle'] += int((ok_rep & ~ok_ang).sum())
+
+        if ok_ang.any():
+            acc_src_parts.append(pts_k[ok_ang])
+            acc_xt_parts.append(Xt[ok_ang].astype(np.float32))
+            acc_xn_parts.append(Xn[ok_ang].astype(np.float32))
+            acc_sup_parts.append(np.full(int(ok_ang.sum()), k, dtype=np.int32))
+
+    if not acc_src_parts:
+        return (
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0, 3), dtype=np.float32),
+            np.zeros((0,), dtype=np.int64),
+            np.zeros((0,), dtype=np.int32),
+            [],
+            rej,
+        )
+
+    src_idx = np.concatenate(acc_src_parts, axis=0)
+    pos_t = np.concatenate(acc_xt_parts, axis=0)
+    pos_tnext = np.concatenate(acc_xn_parts, axis=0)
+    sup = np.concatenate(acc_sup_parts, axis=0)
+    s_ord = np.argsort(src_idx)
+    src_idx = src_idx[s_ord]
+    pos_t = pos_t[s_ord]
+    pos_tnext = pos_tnext[s_ord]
+    sup = sup[s_ord]
+
+    obs_uv_tnext: List[Dict[int, np.ndarray]] = []
+    if need_obs_uv_tnext and all_uvb is not None:
+        for p_i in src_idx:
+            st_i = int(starts[p_i])
+            en_i = st_i + int(counts[p_i])
+            obs_uv_tnext.append({int(all_cam[j]): all_uvb[j] for j in range(st_i, en_i)})
+    return pos_t, pos_tnext, src_idx, sup, obs_uv_tnext, rej
+
+
+def _preunproject_averaged_components(
+    avg_components: List[List[Observation]],
+    cameras: Sequence[Camera],
+    min_track_views: int,
+) -> None:
+    """Batch-unproject all observation geometry pixels per camera."""
+    per_cam_obs: Dict[int, List[Observation]] = {}
+    per_cam_uvs: Dict[int, List[np.ndarray]] = {}
+    for obs_list in avg_components:
+        if len(obs_list) < min_track_views:
+            continue
+        for o in obs_list:
+            per_cam_obs.setdefault(o.cam_idx, []).append(o)
+            per_cam_uvs.setdefault(o.cam_idx, []).append(observation_geom_uv(o))
+    for cam_idx, obs_list in per_cam_obs.items():
+        cam = cameras[cam_idx]
+        if not hasattr(cam, 'unproject_image_points'):
+            continue
+        uvs = np.asarray(per_cam_uvs[cam_idx], dtype=np.float64)
+        rays = cam.unproject_image_points(uvs)
+        for o, ray in zip(obs_list, rays):
+            o.uv_ray = ray
+
+
+def _component_outcome(comp, cameras, p):
+    obs = comp if p.get('_already_averaged', False) else average_observations_per_camera(comp)
+    n_obs = len(obs)
+    if n_obs < p['min_track_views']:
+        return (0, n_obs, None)
+    geom_obs = [
+        Observation(cam_idx=o.cam_idx, uv=observation_geom_uv(o), uv_ray=o.uv_ray)
+        for o in obs
+    ]
+    mean_flow = float(np.mean([o.flow_px for o in obs]))
+    reproj_allowed = p['reproj_thresh_px'] + min(
+        float(p['motion_slack']) * mean_flow, float(p['motion_slack_max_px'])
+    )
+    X = triangulate_multiview_dlt(geom_obs, cameras)
+    if X is None:
+        return (1, n_obs, None)
+    if not within_scene_bounds(X, p['scene_meta'], p['scene_radius_mult']):
+        return (2, n_obs, None)
+    reproj, depths = compute_reprojection_errors(X, geom_obs, cameras)
+    if np.any(depths <= 0):
+        return (3, n_obs, None)
+    if float(np.mean(reproj)) > reproj_allowed:
+        return (4, n_obs, None)
+    if p['min_triangulation_angle_deg'] > 0.0:
+        ang = compute_triangulation_angle_deg(X, geom_obs, cameras)
+        if ang < p['min_triangulation_angle_deg']:
+            return (5, n_obs, None)
+    return (6, n_obs, X)
+
+
+def _geom_chunk(bounds):
+    st = _GEOM_STATE
+    lo, hi = bounds
+    return [_component_outcome(c, st['cameras'], st['p']) for c in st['components'][lo:hi]]
+
+
+def _parallel_component_outcomes(components, cameras, p, workers):
+    import multiprocessing as mp
+    if 'fork' not in mp.get_all_start_methods():
+        return [_component_outcome(c, cameras, p) for c in components]
+    global _GEOM_STATE
+    _GEOM_STATE = {'components': components, 'cameras': cameras, 'p': p}
+    try:
+        n = len(components)
+        step = max(1, -(-n // (workers * 8)))
+        bounds = [(i, min(n, i + step)) for i in range(0, n, step)]
+        with mp.get_context('fork').Pool(workers) as pool:
+            parts = pool.map_async(_geom_chunk, bounds).get(timeout=1800)
+        return [o for part in parts for o in part]
+    finally:
+        _GEOM_STATE = None
 
 
 def reconstruct_frame_cloud(
@@ -3478,8 +4152,12 @@ def reconstruct_frame_cloud(
                 print(f'  [warn] fresh-comp warp failed for cam {c}: {e}')
             finally:
                 dense = None
-                if device is None or str(device).startswith('cuda'):
-                    torch.cuda.empty_cache()
+                if os.environ.get('O4D_FAST_CUDA_CACHE', '1') == '0':
+                    if device is None or str(device).startswith('cuda'):
+                        torch.cuda.empty_cache()
+        if os.environ.get('O4D_FAST_CUDA_CACHE', '1') != '0':
+            if device is None or str(device).startswith('cuda'):
+                torch.cuda.empty_cache()
 
         # Dense tensors are intentionally never returned: doing so recreates
         # an O(number_of_cameras) GPU allocation. The temporal tracker builds
@@ -3683,105 +4361,201 @@ def reconstruct_frame_cloud(
     support_hist: Dict[str, int] = {}
     accepted_support_hist: Dict[str, int] = {}
 
-    for component_id, comp in enumerate(components):
-        obs = average_observations_per_camera(comp)
-        n_obs = len(obs)
-        support_hist[str(n_obs)] = support_hist.get(str(n_obs), 0) + 1
-        audit_record_idx = -1
-        if audit_active:
-            camera_observation = next(
-                (o for o in obs if int(o.cam_idx) == audit_camera_idx), None
+    _geom_workers = int(os.environ.get('O4D_GEOM_WORKERS', '16'))
+    _outcomes = None
+    _avg_components = None
+    _batch_done = False
+    if (not audit_active) and _geom_workers > 1 and len(components) >= 20000:
+        _prewarm_camera_caches(cameras)
+        _fast_geom_on = os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0'
+        _cam_tables = _build_fast_cam_tables(cameras) if (_fast_geom_on and os.environ.get('O4D_BATCH_GEOM', '1') != '0') else None
+        if _fast_geom_on:
+            _avg_components = [average_observations_per_camera(c) for c in components]
+            _preunproject_averaged_components(_avg_components, cameras, min_track_views)
+        if _cam_tables is not None and _avg_components is not None:
+            _acc_cids, _acc_X, _rej, _sh, _ash = _batch_component_outcomes(
+                _avg_components,
+                cameras,
+                {
+                    'min_track_views': min_track_views,
+                    'reproj_thresh_px': reproj_thresh_px,
+                    'motion_slack': motion_slack,
+                    'motion_slack_max_px': motion_slack_max_px,
+                    'scene_meta': scene_meta,
+                    'scene_radius_mult': scene_radius_mult,
+                    'min_triangulation_angle_deg': min_triangulation_angle_deg,
+                },
+                _cam_tables,
             )
-            if (
-                camera_observation is not None
-                and bool(
-                    _points_in_roi(
-                        np.asarray(camera_observation.uv)[None],
-                        spatial_audit_roi,
-                    )[0]
-                )
-            ):
-                audit_record_idx = len(audit_records)
-                audit_records.append({
-                    'component_id': int(component_id),
-                    'uv': np.asarray(camera_observation.uv, dtype=np.float64).tolist(),
-                    'support': int(n_obs),
-                    'status': 'min_views',
-                })
-
-        if n_obs < min_track_views:
-            rej_min_views += 1
-            continue
-
-        # Geometry runs on sync-compensated pixels; color/mask/tracking keep raw.
-        geom_obs = [
-            Observation(cam_idx=o.cam_idx, uv=observation_geom_uv(o))
-            for o in obs
-        ]
-        mean_flow = float(np.mean([o.flow_px for o in obs]))
-        reproj_allowed = reproj_thresh_px + min(
-            float(motion_slack) * mean_flow, float(motion_slack_max_px)
-        )
-
-        X = triangulate_multiview_dlt(geom_obs, cameras)
-        if X is None:
-            if audit_record_idx >= 0:
-                audit_records[audit_record_idx]['status'] = 'triangulation_failed'
-            rej_triang += 1
-            continue
-
-        if audit_record_idx >= 0:
-            audit_records[audit_record_idx]['position'] = (
-                np.asarray(X, dtype=np.float64).tolist()
+            rej_min_views += _rej['min_views']
+            rej_triang += _rej['triang']
+            rej_bounds += _rej['bounds']
+            rej_depth += _rej['depth']
+            rej_reproj += _rej['reproj']
+            rej_angle += _rej['angle']
+            support_hist.update(_sh)
+            accepted_support_hist.update(_ash)
+            _need_mask_uvs = masks_root is not None
+            for _row_i, _cid in enumerate(_acc_cids):
+                obs = _avg_components[int(_cid)]
+                out_positions.append(_acc_X[_row_i])
+                out_observations.append([(o.cam_idx, o.uv.astype(np.float32)) for o in obs])
+                if _need_mask_uvs:
+                    out_obs_uvs_for_mask.append({o.cam_idx: o.uv for o in obs})
+                out_support_counts.append(len(obs))
+                out_audit_record_indices.append(-1)
+            accepted = len(out_positions)
+            _batch_done = True
+        else:
+            _comp_input = _avg_components if _avg_components is not None else components
+            _already_avg = _avg_components is not None
+            _outcomes = _parallel_component_outcomes(
+                _comp_input, cameras,
+                {
+                    'min_track_views': min_track_views,
+                    'reproj_thresh_px': reproj_thresh_px,
+                    'motion_slack': motion_slack,
+                    'motion_slack_max_px': motion_slack_max_px,
+                    'scene_meta': scene_meta,
+                    'scene_radius_mult': scene_radius_mult,
+                    'min_triangulation_angle_deg': min_triangulation_angle_deg,
+                    '_already_averaged': _already_avg,
+                },
+                _geom_workers,
             )
-            audit_records[audit_record_idx]['reprojection_allowed_px'] = float(
-                reproj_allowed
-            )
-
-        if not within_scene_bounds(X, scene_meta, scene_radius_mult):
-            if audit_record_idx >= 0:
-                audit_records[audit_record_idx]['status'] = 'outside_bounds'
-            rej_bounds += 1
-            continue
-
-        reproj, depths = compute_reprojection_errors(X, geom_obs, cameras)
-        if audit_record_idx >= 0:
-            audit_records[audit_record_idx]['mean_reprojection_px'] = float(
-                np.mean(reproj)
-            )
-            audit_records[audit_record_idx]['max_reprojection_px'] = float(
-                np.max(reproj)
-            )
-        if np.any(depths <= 0):
-            if audit_record_idx >= 0:
-                audit_records[audit_record_idx]['status'] = 'negative_depth'
-            rej_depth += 1
-            continue
-        if float(np.mean(reproj)) > reproj_allowed:
-            if audit_record_idx >= 0:
-                audit_records[audit_record_idx]['status'] = 'reprojection'
-            rej_reproj += 1
-            continue
-
-        if min_triangulation_angle_deg > 0.0:
-            ang = compute_triangulation_angle_deg(X, geom_obs, cameras)
-            if audit_record_idx >= 0:
-                audit_records[audit_record_idx]['triangulation_angle_deg'] = float(ang)
-            if ang < min_triangulation_angle_deg:
-                if audit_record_idx >= 0:
-                    audit_records[audit_record_idx]['status'] = (
-                        'triangulation_angle'
-                    )
+    if _batch_done:
+        pass
+    elif _outcomes is not None:
+        _need_mask_uvs = masks_root is not None
+        for component_id, (_code, n_obs, X) in enumerate(_outcomes):
+            support_hist[str(n_obs)] = support_hist.get(str(n_obs), 0) + 1
+            if _code == 0:
+                rej_min_views += 1
+                continue
+            if _code == 1:
+                rej_triang += 1
+                continue
+            if _code == 2:
+                rej_bounds += 1
+                continue
+            if _code == 3:
+                rej_depth += 1
+                continue
+            if _code == 4:
+                rej_reproj += 1
+                continue
+            if _code == 5:
                 rej_angle += 1
                 continue
+            obs = _avg_components[component_id] if _avg_components is not None else average_observations_per_camera(components[component_id])
+            out_positions.append(X.astype(np.float32))
+            out_observations.append([(o.cam_idx, o.uv.astype(np.float32)) for o in obs])
+            if _need_mask_uvs:
+                out_obs_uvs_for_mask.append({o.cam_idx: o.uv for o in obs})
+            out_support_counts.append(int(n_obs))
+            out_audit_record_indices.append(-1)
+            accepted += 1
+            accepted_support_hist[str(n_obs)] = accepted_support_hist.get(str(n_obs), 0) + 1
+    else:
+        for component_id, comp in enumerate(components):
+            obs = average_observations_per_camera(comp)
+            n_obs = len(obs)
+            support_hist[str(n_obs)] = support_hist.get(str(n_obs), 0) + 1
+            audit_record_idx = -1
+            if audit_active:
+                camera_observation = next(
+                    (o for o in obs if int(o.cam_idx) == audit_camera_idx), None
+                )
+                if (
+                    camera_observation is not None
+                    and bool(
+                        _points_in_roi(
+                            np.asarray(camera_observation.uv)[None],
+                            spatial_audit_roi,
+                        )[0]
+                    )
+                ):
+                    audit_record_idx = len(audit_records)
+                    audit_records.append({
+                        'component_id': int(component_id),
+                        'uv': np.asarray(camera_observation.uv, dtype=np.float64).tolist(),
+                        'support': int(n_obs),
+                        'status': 'min_views',
+                    })
 
-        out_positions.append(X.astype(np.float32))
-        out_observations.append([(o.cam_idx, o.uv.astype(np.float32)) for o in obs])
-        out_obs_uvs_for_mask.append({o.cam_idx: o.uv for o in obs})
-        out_support_counts.append(int(n_obs))
-        out_audit_record_indices.append(int(audit_record_idx))
-        accepted += 1
-        accepted_support_hist[str(n_obs)] = accepted_support_hist.get(str(n_obs), 0) + 1
+            if n_obs < min_track_views:
+                rej_min_views += 1
+                continue
+
+            # Geometry runs on sync-compensated pixels; color/mask/tracking keep raw.
+            geom_obs = [
+                Observation(cam_idx=o.cam_idx, uv=observation_geom_uv(o))
+                for o in obs
+            ]
+            mean_flow = float(np.mean([o.flow_px for o in obs]))
+            reproj_allowed = reproj_thresh_px + min(
+                float(motion_slack) * mean_flow, float(motion_slack_max_px)
+            )
+
+            X = triangulate_multiview_dlt(geom_obs, cameras)
+            if X is None:
+                if audit_record_idx >= 0:
+                    audit_records[audit_record_idx]['status'] = 'triangulation_failed'
+                rej_triang += 1
+                continue
+
+            if audit_record_idx >= 0:
+                audit_records[audit_record_idx]['position'] = (
+                    np.asarray(X, dtype=np.float64).tolist()
+                )
+                audit_records[audit_record_idx]['reprojection_allowed_px'] = float(
+                    reproj_allowed
+                )
+
+            if not within_scene_bounds(X, scene_meta, scene_radius_mult):
+                if audit_record_idx >= 0:
+                    audit_records[audit_record_idx]['status'] = 'outside_bounds'
+                rej_bounds += 1
+                continue
+
+            reproj, depths = compute_reprojection_errors(X, geom_obs, cameras)
+            if audit_record_idx >= 0:
+                audit_records[audit_record_idx]['mean_reprojection_px'] = float(
+                    np.mean(reproj)
+                )
+                audit_records[audit_record_idx]['max_reprojection_px'] = float(
+                    np.max(reproj)
+                )
+            if np.any(depths <= 0):
+                if audit_record_idx >= 0:
+                    audit_records[audit_record_idx]['status'] = 'negative_depth'
+                rej_depth += 1
+                continue
+            if float(np.mean(reproj)) > reproj_allowed:
+                if audit_record_idx >= 0:
+                    audit_records[audit_record_idx]['status'] = 'reprojection'
+                rej_reproj += 1
+                continue
+
+            if min_triangulation_angle_deg > 0.0:
+                ang = compute_triangulation_angle_deg(X, geom_obs, cameras)
+                if audit_record_idx >= 0:
+                    audit_records[audit_record_idx]['triangulation_angle_deg'] = float(ang)
+                if ang < min_triangulation_angle_deg:
+                    if audit_record_idx >= 0:
+                        audit_records[audit_record_idx]['status'] = (
+                            'triangulation_angle'
+                        )
+                    rej_angle += 1
+                    continue
+
+            out_positions.append(X.astype(np.float32))
+            out_observations.append([(o.cam_idx, o.uv.astype(np.float32)) for o in obs])
+            out_obs_uvs_for_mask.append({o.cam_idx: o.uv for o in obs})
+            out_support_counts.append(int(n_obs))
+            out_audit_record_indices.append(int(audit_record_idx))
+            accepted += 1
+            accepted_support_hist[str(n_obs)] = accepted_support_hist.get(str(n_obs), 0) + 1
 
     # Distortion-aware mask filter (before color sampling saves wasted work).
     if masks_root is not None and out_positions:
@@ -3955,6 +4729,83 @@ def reconstruct_frame_cloud(
 # ---------------------------------------------------------------------------
 
 
+# Per-point decision of track_points_to_next_keyframe (unchanged arithmetic) for parallel workers.
+# Codes: 0 no warp, 1 min views, 2 triangulation, 3 bounds, 4 reprojection, 5 angle, 6 accepted.
+_TRACK_STATE: Optional[dict] = None
+
+
+def _track_outcome(obs_map, cameras, p):
+    if len(obs_map) == 0:
+        return (0, None, None)
+    if len(obs_map) < p['min_tracked_views']:
+        return (1, None, None)
+    obs_t_sym = [
+        Observation(
+            cam_idx=int(c),
+            uv=np.asarray(values[0], dtype=np.float64),
+            uv_ray=values[5] if len(values) > 5 else None,
+        )
+        for c, values in obs_map.items()
+    ]
+    obs_tnext = [
+        Observation(
+            cam_idx=int(c),
+            uv=np.asarray(values[1], dtype=np.float64),
+            uv_ray=values[6] if len(values) > 6 else None,
+        )
+        for c, values in obs_map.items()
+    ]
+    X_t_sym = triangulate_multiview_dlt(obs_t_sym, cameras)
+    if X_t_sym is None:
+        return (2, None, None)
+    X_tnext = triangulate_multiview_dlt(obs_tnext, cameras)
+    if X_tnext is None:
+        return (2, None, None)
+    if not within_scene_bounds(X_t_sym, p['scene_meta'], p['scene_radius_mult']) or not within_scene_bounds(X_tnext, p['scene_meta'], p['scene_radius_mult']):
+        return (3, None, None)
+    mean_flow_pf = float(np.mean([values[4] for values in obs_map.values()]))
+    reproj_allowed = p['temporal_reproj_thresh_px'] + min(
+        float(p['motion_slack']) * mean_flow_pf, float(p['motion_slack_max_px'])
+    )
+    reproj_t, depths_t = compute_reprojection_errors(X_t_sym, obs_t_sym, cameras)
+    if np.any(depths_t <= 0) or float(np.mean(reproj_t)) > reproj_allowed:
+        return (4, None, None)
+    reproj, depths = compute_reprojection_errors(X_tnext, obs_tnext, cameras)
+    if np.any(depths <= 0):
+        return (4, None, None)
+    if float(np.mean(reproj)) > reproj_allowed:
+        return (4, None, None)
+    if p['min_triangulation_angle_deg'] > 0.0:
+        ang_t = compute_triangulation_angle_deg(X_t_sym, obs_t_sym, cameras)
+        ang_tnext = compute_triangulation_angle_deg(X_tnext, obs_tnext, cameras)
+        if min(ang_t, ang_tnext) < p['min_triangulation_angle_deg']:
+            return (5, None, None)
+    return (6, X_t_sym, X_tnext)
+
+
+def _track_chunk(bounds):
+    st = _TRACK_STATE
+    lo, hi = bounds
+    wo = st['warped_obs']
+    return [_track_outcome(wo.get(i, {}), st['cameras'], st['p']) for i in range(lo, hi)]
+
+
+def _parallel_track_outcomes(n_points, warped_obs, cameras, p, workers):
+    import multiprocessing as mp
+    if 'fork' not in mp.get_all_start_methods():
+        return [_track_outcome(warped_obs.get(i, {}), cameras, p) for i in range(n_points)]
+    global _TRACK_STATE
+    _TRACK_STATE = {'warped_obs': warped_obs, 'cameras': cameras, 'p': p}
+    try:
+        step = max(1, -(-n_points // (workers * 8)))
+        bounds = [(i, min(n_points, i + step)) for i in range(0, n_points, step)]
+        with mp.get_context('fork').Pool(workers) as pool:
+            parts = pool.map_async(_track_chunk, bounds).get(timeout=1800)
+        return [o for part in parts for o in part]
+    finally:
+        _TRACK_STATE = None
+
+
 def track_points_to_next_keyframe(
     cloud_t: FramePointCloud,
     cameras: Sequence[Camera],
@@ -4040,6 +4891,20 @@ def track_points_to_next_keyframe(
 
     # cam -> (canonical uv at t, canonical uv at t+delta, actual uv in target image, certainty)
     warped_obs: Dict[int, Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, float]]] = {}
+    _fast_track_tables = (
+        _build_fast_cam_tables(cameras)
+        if (os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0' and os.environ.get('O4D_BATCH_GEOM', '1') != '0')
+        else None
+    )
+    _use_batch_track = _fast_track_tables is not None
+    _bt_pt: List[np.ndarray] = []
+    _bt_cam: List[np.ndarray] = []
+    _bt_uvt: List[np.ndarray] = []
+    _bt_uvn: List[np.ndarray] = []
+    _bt_uvb: List[np.ndarray] = []
+    _bt_fl: List[np.ndarray] = []
+    _bt_rt: List[np.ndarray] = []
+    _bt_rn: List[np.ndarray] = []
     # Magnitude for per-frame flow; the signed value orders the two capture
     # times (negative when tracking back to t - delta for centred velocity).
     delta_nominal = max(abs(int(temporal_frame_delta)), 1)
@@ -4148,143 +5013,299 @@ def track_points_to_next_keyframe(
             continue
         finally:
             dense = None
-            if device.startswith('cuda'):
-                torch.cuda.empty_cache()
+            if os.environ.get('O4D_FAST_CUDA_CACHE', '1') == '0':
+                if device.startswith('cuda'):
+                    torch.cuda.empty_cache()
 
-        for row_idx, ((p_idx, uv_a), uv_b, c) in enumerate(zip(queries, uvs_b, certs)):
-            if (
-                uv_b[0] < 0
-                or uv_b[0] > dense_w_b - 1
-                or uv_b[1] < 0
-                or uv_b[1] > dense_h_b - 1
-            ):
-                continue
-            uv_a64 = np.asarray(uv_a, dtype=np.float64)
-            uv_b64 = np.asarray(uv_b, dtype=np.float64)
-            obs_flow_pf = float(
-                np.linalg.norm(uv_b64 - uv_a64) / float(delta_nominal)
+        if os.environ.get('O4D_FAST_CPU_GEOM', '1') != '0':
+            # Vectorized per-camera filter + batched unproject_image_points.
+            uv_a64_all = uvs_a.astype(np.float64, copy=False)
+            uv_b64_all = np.asarray(uvs_b, dtype=np.float64)
+            certs_arr = np.asarray(certs, dtype=np.float64)
+            in_bounds = (
+                (uv_b64_all[:, 0] >= 0.0)
+                & (uv_b64_all[:, 0] <= float(dense_w_b - 1))
+                & (uv_b64_all[:, 1] >= 0.0)
+                & (uv_b64_all[:, 1] <= float(dense_h_b - 1))
             )
-            # Motion blur legitimately lowers warp certainty on fast pixels;
-            # let them in at a lower floor instead of losing the whole limb.
-            cert_floor = float(temporal_min_certainty)
-            if (
-                float(temporal_min_certainty_fast) > 0.0
-                and obs_flow_pf >= float(temporal_fast_flow_px)
-            ):
-                cert_floor = min(cert_floor, float(temporal_min_certainty_fast))
-            if c < cert_floor:
-                stats['rej_low_certainty'] += 1
-                continue
-            if not cycle_ok[row_idx]:
-                stats['rej_cycle'] += 1
-                continue
-            uv_t_canon = uv_a64
-            uv_tnext_canon = uv_b64
+            ib_idx = np.flatnonzero(in_bounds)
+            if len(ib_idx) > 0:
+                ua = uv_a64_all[ib_idx]
+                ub = uv_b64_all[ib_idx]
+                cc = certs_arr[ib_idx]
+                flow_pf_arr = np.linalg.norm(ub - ua, axis=1) / float(delta_nominal)
+                cert_floor_arr = np.full(len(ib_idx), float(temporal_min_certainty), dtype=np.float64)
+                if float(temporal_min_certainty_fast) > 0.0:
+                    fast_mask = flow_pf_arr >= float(temporal_fast_flow_px)
+                    cert_floor_arr[fast_mask] = min(
+                        float(temporal_min_certainty), float(temporal_min_certainty_fast)
+                    )
+                low_c = cc < cert_floor_arr
+                stats['rej_low_certainty'] += int(low_c.sum())
+                ok1 = ~low_c
+                cyc_fail = ok1 & (~cycle_ok[ib_idx])
+                stats['rej_cycle'] += int(cyc_fail.sum())
+                keep_local = np.flatnonzero(ok1 & cycle_ok[ib_idx])
+                if len(keep_local) > 0:
+                    ua_k = ua[keep_local]
+                    ub_k = ub[keep_local]
+                    cc_k = cc[keep_local]
+                    fl_k = flow_pf_arr[keep_local]
+                    uv_t_c = ua_k
+                    uv_n_c = ub_k
+                    if sync_motion_compensate and (
+                        capture_residual_t is not None
+                        or capture_residual_tnext is not None
+                        or rs_coef != 0.0
+                    ):
+                        tau_a = rs_tau_frames(
+                            residual_t[cam_idx], rs_sign_c, rs_readout_frames,
+                            ua_k[:, rs_ax], rs_extent_c, rs_reference, rs_u_ref_c,
+                        )
+                        tau_b = rs_tau_frames(
+                            residual_tnext[cam_idx], rs_sign_c, rs_readout_frames,
+                            ub_k[:, rs_ax], rs_extent_c, rs_reference, rs_u_ref_c,
+                        )
+                        obs_int = float(delta_signed) + tau_b - tau_a
+                        valid_int = np.abs(obs_int) > 1e-4
+                        if np.any(valid_int):
+                            uv_t_c = ua_k.copy()
+                            uv_n_c = ub_k.copy()
+                            img_vel = (ub_k[valid_int] - ua_k[valid_int]) / obs_int[valid_int, None]
+                            uv_t_c[valid_int] = ua_k[valid_int] - tau_a[valid_int, None] * img_vel
+                            uv_n_c[valid_int] = ub_k[valid_int] - tau_b[valid_int, None] * img_vel
+                    cam_obj = cameras[cam_idx]
+                    has_unproj = hasattr(cam_obj, 'unproject_image_points')
+                    rays_t = cam_obj.unproject_image_points(uv_t_c) if has_unproj else None
+                    rays_n = cam_obj.unproject_image_points(uv_n_c) if has_unproj else None
+                    orig_indices = ib_idx[keep_local]
+                    if _use_batch_track and has_unproj:
+                        q_pids = np.fromiter((q[0] for q in queries), dtype=np.int64, count=len(queries))
+                        p_sel = q_pids[orig_indices]
+                        _bt_pt.append(p_sel)
+                        _bt_cam.append(np.full(len(p_sel), cam_idx, dtype=np.int32))
+                        _bt_uvt.append(uv_t_c)
+                        _bt_uvn.append(uv_n_c)
+                        if masks_tnext is not None:
+                            _bt_uvb.append(ub_k)
+                        _bt_fl.append(fl_k)
+                        _bt_rt.append(rays_t)
+                        _bt_rn.append(rays_n)
+                    else:
+                        for j_idx, orig_i in enumerate(orig_indices):
+                            p_idx = queries[int(orig_i)][0]
+                            d_p = warped_obs.get(p_idx)
+                            if d_p is None:
+                                d_p = {}
+                                warped_obs[p_idx] = d_p
+                            d_p[cam_idx] = (
+                                uv_t_c[j_idx],
+                                uv_n_c[j_idx],
+                                ub_k[j_idx],
+                                float(cc_k[j_idx]),
+                                float(fl_k[j_idx]),
+                                rays_t[j_idx] if rays_t is not None else None,
+                                rays_n[j_idx] if rays_n is not None else None,
+                            )
+        else:
+            for row_idx, ((p_idx, uv_a), uv_b, c) in enumerate(zip(queries, uvs_b, certs)):
+                if (
+                    uv_b[0] < 0
+                    or uv_b[0] > dense_w_b - 1
+                    or uv_b[1] < 0
+                    or uv_b[1] > dense_h_b - 1
+                ):
+                    continue
+                uv_a64 = np.asarray(uv_a, dtype=np.float64)
+                uv_b64 = np.asarray(uv_b, dtype=np.float64)
+                obs_flow_pf = float(
+                    np.linalg.norm(uv_b64 - uv_a64) / float(delta_nominal)
+                )
+                # Motion blur legitimately lowers warp certainty on fast pixels;
+                # let them in at a lower floor instead of losing the whole limb.
+                cert_floor = float(temporal_min_certainty)
+                if (
+                    float(temporal_min_certainty_fast) > 0.0
+                    and obs_flow_pf >= float(temporal_fast_flow_px)
+                ):
+                    cert_floor = min(cert_floor, float(temporal_min_certainty_fast))
+                if c < cert_floor:
+                    stats['rej_low_certainty'] += 1
+                    continue
+                if not cycle_ok[row_idx]:
+                    stats['rej_cycle'] += 1
+                    continue
+                uv_t_canon = uv_a64
+                uv_tnext_canon = uv_b64
 
-            if sync_motion_compensate and (
-                capture_residual_t is not None
-                or capture_residual_tnext is not None
-                or rs_coef != 0.0
-            ):
-                tau_a = float(rs_tau_frames(residual_t[cam_idx], rs_sign_c, rs_readout_frames,
-                                            uv_a64[rs_ax], rs_extent_c, rs_reference, rs_u_ref_c))
-                tau_b = float(rs_tau_frames(residual_tnext[cam_idx], rs_sign_c, rs_readout_frames,
-                                            uv_b64[rs_ax], rs_extent_c, rs_reference, rs_u_ref_c))
-                observed_interval = float(delta_signed) + tau_b - tau_a
-                if abs(observed_interval) > 1e-4:
-                    image_velocity = (uv_b64 - uv_a64) / observed_interval
-                    # Shift each asynchronous observation to the requested global times.
-                    uv_t_canon = uv_a64 - tau_a * image_velocity
-                    uv_tnext_canon = uv_b64 - tau_b * image_velocity
+                if sync_motion_compensate and (
+                    capture_residual_t is not None
+                    or capture_residual_tnext is not None
+                    or rs_coef != 0.0
+                ):
+                    tau_a = float(rs_tau_frames(residual_t[cam_idx], rs_sign_c, rs_readout_frames,
+                                                uv_a64[rs_ax], rs_extent_c, rs_reference, rs_u_ref_c))
+                    tau_b = float(rs_tau_frames(residual_tnext[cam_idx], rs_sign_c, rs_readout_frames,
+                                                uv_b64[rs_ax], rs_extent_c, rs_reference, rs_u_ref_c))
+                    observed_interval = float(delta_signed) + tau_b - tau_a
+                    if abs(observed_interval) > 1e-4:
+                        image_velocity = (uv_b64 - uv_a64) / observed_interval
+                        # Shift each asynchronous observation to the requested global times.
+                        uv_t_canon = uv_a64 - tau_a * image_velocity
+                        uv_tnext_canon = uv_b64 - tau_b * image_velocity
 
-            warped_obs.setdefault(p_idx, {})[cam_idx] = (
-                uv_t_canon, uv_tnext_canon, uv_b64, float(c), obs_flow_pf
-            )
+                warped_obs.setdefault(p_idx, {})[cam_idx] = (
+                    uv_t_canon, uv_tnext_canon, uv_b64, float(c), obs_flow_pf
+                )
+
+    if os.environ.get('O4D_FAST_CUDA_CACHE', '1') != '0' and warps_override is None and device.startswith('cuda'):
+        torch.cuda.empty_cache()
 
     tracked_X_t: List[np.ndarray] = []
     tracked_X_tnext: List[np.ndarray] = []
     tracked_src_indices: List[int] = []
     tracked_obs_uv_tnext: List[Dict[int, np.ndarray]] = []
     tracked_support_counts: List[int] = []
+    _batch_track_result = None
 
-    for p_idx in range(len(cloud_t.positions)):
-        obs_map = warped_obs.get(p_idx, {})
-        if len(obs_map) == 0:
-            stats['rej_no_warp'] += 1
-            continue
-        if len(obs_map) < min_tracked_views:
-            stats['rej_min_views'] += 1
-            continue
-
-        # Triangulate both endpoints from the identical camera subset. When
-        # sync offsets are supplied, observations have already been shifted to
-        # common global times using the measured image displacement.
-        obs_t_sym = [
-            Observation(cam_idx=int(c), uv=np.asarray(values[0], dtype=np.float64))
-            for c, values in obs_map.items()
-        ]
-        obs_tnext = [
-            Observation(cam_idx=int(c), uv=np.asarray(values[1], dtype=np.float64))
-            for c, values in obs_map.items()
-        ]
-        X_t_sym = triangulate_multiview_dlt(obs_t_sym, cameras)
-        if X_t_sym is None:
-            stats['rej_triangulation'] += 1
-            continue
-        X_tnext = triangulate_multiview_dlt(obs_tnext, cameras)
-        if X_tnext is None:
-            stats['rej_triangulation'] += 1
-            continue
-
-        if not within_scene_bounds(X_t_sym, scene_meta, scene_radius_mult) or not within_scene_bounds(X_tnext, scene_meta, scene_radius_mult):
-            stats['rej_bounds'] += 1
-            continue
-
-        # Widen the reprojection gate proportionally to local image motion so
-        # blur-noisy fast points survive; static points keep the strict gate.
-        mean_flow_pf = float(np.mean([values[4] for values in obs_map.values()]))
-        reproj_allowed = temporal_reproj_thresh_px + min(
-            float(motion_slack) * mean_flow_pf, float(motion_slack_max_px)
+    if _use_batch_track:
+        _bt_pos_t, _bt_pos_n, _bt_src, _bt_sup, _bt_obs_uv, _bt_rej = _batch_track_from_flat(
+            len(cloud_t.positions),
+            _bt_pt, _bt_cam, _bt_uvt, _bt_uvn, _bt_uvb, _bt_fl, _bt_rt, _bt_rn,
+            _fast_track_tables,
+            {
+                'min_tracked_views': min_tracked_views,
+                'scene_meta': scene_meta,
+                'scene_radius_mult': scene_radius_mult,
+                'temporal_reproj_thresh_px': temporal_reproj_thresh_px,
+                'motion_slack': motion_slack,
+                'motion_slack_max_px': motion_slack_max_px,
+                'min_triangulation_angle_deg': min_triangulation_angle_deg,
+            },
+            need_obs_uv_tnext=(masks_tnext is not None),
         )
+        for _rk, _rv in _bt_rej.items():
+            stats[_rk] += int(_rv)
+        stats['accepted'] += int(len(_bt_src))
+        _batch_track_result = (_bt_pos_t, _bt_pos_n, _bt_src, _bt_sup, _bt_obs_uv)
 
-        reproj_t, depths_t = compute_reprojection_errors(X_t_sym, obs_t_sym, cameras)
-        if np.any(depths_t <= 0) or float(np.mean(reproj_t)) > reproj_allowed:
-            stats['rej_reprojection'] += 1
-            continue
-
-        reproj, depths = compute_reprojection_errors(X_tnext, obs_tnext, cameras)
-        if np.any(depths <= 0):
-            stats['rej_reprojection'] += 1
-            continue
-        if float(np.mean(reproj)) > reproj_allowed:
-            stats['rej_reprojection'] += 1
-            continue
-
-        if min_triangulation_angle_deg > 0.0:
-            ang_t = compute_triangulation_angle_deg(X_t_sym, obs_t_sym, cameras)
-            ang_tnext = compute_triangulation_angle_deg(X_tnext, obs_tnext, cameras)
-            if min(ang_t, ang_tnext) < min_triangulation_angle_deg:
-                stats['rej_angle'] += 1
+    _geom_workers = int(os.environ.get('O4D_GEOM_WORKERS', '16'))
+    _track_outcomes = None
+    if _batch_track_result is None and _geom_workers > 1 and len(cloud_t.positions) >= 20000:
+        _prewarm_camera_caches(cameras)
+        _track_outcomes = _parallel_track_outcomes(
+            len(cloud_t.positions), warped_obs, cameras,
+            {
+                'min_tracked_views': min_tracked_views,
+                'scene_meta': scene_meta,
+                'scene_radius_mult': scene_radius_mult,
+                'temporal_reproj_thresh_px': temporal_reproj_thresh_px,
+                'motion_slack': motion_slack,
+                'motion_slack_max_px': motion_slack_max_px,
+                'min_triangulation_angle_deg': min_triangulation_angle_deg,
+            },
+            _geom_workers,
+        )
+    if _batch_track_result is not None:
+        pass
+    elif _track_outcomes is not None:
+        _track_stat = {0: 'rej_no_warp', 1: 'rej_min_views', 2: 'rej_triangulation',
+                       3: 'rej_bounds', 4: 'rej_reprojection', 5: 'rej_angle'}
+        _need_t_mask = masks_tnext is not None
+        for p_idx, (_code, X_t_sym, X_tnext) in enumerate(_track_outcomes):
+            if _code != 6:
+                stats[_track_stat[_code]] += 1
+                continue
+            obs_map = warped_obs.get(p_idx, {})
+            tracked_X_t.append(X_t_sym.astype(np.float32))
+            tracked_X_tnext.append(X_tnext.astype(np.float32))
+            tracked_src_indices.append(int(p_idx))
+            if _need_t_mask:
+                tracked_obs_uv_tnext.append({c: values[2] for c, values in obs_map.items()})
+            tracked_support_counts.append(int(len(obs_map)))
+            stats['accepted'] += 1
+    else:
+        for p_idx in range(len(cloud_t.positions)):
+            obs_map = warped_obs.get(p_idx, {})
+            if len(obs_map) == 0:
+                stats['rej_no_warp'] += 1
+                continue
+            if len(obs_map) < min_tracked_views:
+                stats['rej_min_views'] += 1
                 continue
 
-        # The mask vote runs as one batched call after this loop.
-        tracked_X_t.append(X_t_sym.astype(np.float32))
-        tracked_X_tnext.append(X_tnext.astype(np.float32))
-        tracked_src_indices.append(int(p_idx))
-        tracked_obs_uv_tnext.append({c: values[2] for c, values in obs_map.items()})
-        tracked_support_counts.append(int(len(obs_map)))
-        stats['accepted'] += 1
+            # Triangulate both endpoints from the identical camera subset. When
+            # sync offsets are supplied, observations have already been shifted to
+            # common global times using the measured image displacement.
+            obs_t_sym = [
+                Observation(cam_idx=int(c), uv=np.asarray(values[0], dtype=np.float64))
+                for c, values in obs_map.items()
+            ]
+            obs_tnext = [
+                Observation(cam_idx=int(c), uv=np.asarray(values[1], dtype=np.float64))
+                for c, values in obs_map.items()
+            ]
+            X_t_sym = triangulate_multiview_dlt(obs_t_sym, cameras)
+            if X_t_sym is None:
+                stats['rej_triangulation'] += 1
+                continue
+            X_tnext = triangulate_multiview_dlt(obs_tnext, cameras)
+            if X_tnext is None:
+                stats['rej_triangulation'] += 1
+                continue
+
+            if not within_scene_bounds(X_t_sym, scene_meta, scene_radius_mult) or not within_scene_bounds(X_tnext, scene_meta, scene_radius_mult):
+                stats['rej_bounds'] += 1
+                continue
+
+            # Widen the reprojection gate proportionally to local image motion so
+            # blur-noisy fast points survive; static points keep the strict gate.
+            mean_flow_pf = float(np.mean([values[4] for values in obs_map.values()]))
+            reproj_allowed = temporal_reproj_thresh_px + min(
+                float(motion_slack) * mean_flow_pf, float(motion_slack_max_px)
+            )
+
+            reproj_t, depths_t = compute_reprojection_errors(X_t_sym, obs_t_sym, cameras)
+            if np.any(depths_t <= 0) or float(np.mean(reproj_t)) > reproj_allowed:
+                stats['rej_reprojection'] += 1
+                continue
+
+            reproj, depths = compute_reprojection_errors(X_tnext, obs_tnext, cameras)
+            if np.any(depths <= 0):
+                stats['rej_reprojection'] += 1
+                continue
+            if float(np.mean(reproj)) > reproj_allowed:
+                stats['rej_reprojection'] += 1
+                continue
+
+            if min_triangulation_angle_deg > 0.0:
+                ang_t = compute_triangulation_angle_deg(X_t_sym, obs_t_sym, cameras)
+                ang_tnext = compute_triangulation_angle_deg(X_tnext, obs_tnext, cameras)
+                if min(ang_t, ang_tnext) < min_triangulation_angle_deg:
+                    stats['rej_angle'] += 1
+                    continue
+
+            # The mask vote runs as one batched call after this loop.
+            tracked_X_t.append(X_t_sym.astype(np.float32))
+            tracked_X_tnext.append(X_tnext.astype(np.float32))
+            tracked_src_indices.append(int(p_idx))
+            tracked_obs_uv_tnext.append({c: values[2] for c, values in obs_map.items()})
+            tracked_support_counts.append(int(len(obs_map)))
+            stats['accepted'] += 1
 
     pos_t = np.zeros((0, 3), dtype=np.float32)
     pos_tnext = np.zeros((0, 3), dtype=np.float32)
     src_idx = np.zeros((0,), dtype=np.int64)
     support_arr = np.zeros((0,), dtype=np.int32)
 
-    if tracked_X_t:
-        pos_t = np.stack(tracked_X_t, axis=0)
-        pos_tnext = np.stack(tracked_X_tnext, axis=0)
-        src_idx = np.asarray(tracked_src_indices, dtype=np.int64)
-        support_arr = np.asarray(tracked_support_counts, dtype=np.int32)
+    if _batch_track_result is not None or tracked_X_t:
+        if _batch_track_result is not None:
+            pos_t, pos_tnext, src_idx, support_arr, tracked_obs_uv_tnext = _batch_track_result
+        else:
+            pos_t = np.stack(tracked_X_t, axis=0)
+            pos_tnext = np.stack(tracked_X_tnext, axis=0)
+            src_idx = np.asarray(tracked_src_indices, dtype=np.int64)
+            support_arr = np.asarray(tracked_support_counts, dtype=np.int32)
 
         # One batched mask vote for every survivor, matching how the fresh
         # path filters its cloud. Per-point calls project the full camera rig
@@ -5647,7 +6668,7 @@ def accelerations_for_rows(
     if n == 0 or len(tracked_positions) == 0:
         return accel, has
     dist, idx = cKDTree(np.asarray(tracked_positions, np.float64)).query(
-        np.asarray(row_positions, np.float64), k=1
+        np.asarray(row_positions, np.float64), k=1, workers=_kdtree_workers()
     )
     hit = dist <= tol
     accel[hit] = np.asarray(tracked_accel)[idx[hit]]
@@ -6111,7 +7132,7 @@ def _append_assembled_frame(
             # points at the same keyframe, inverse-distance weighted.
             k = min(int(getattr(args, 'untracked_velocity_knn', 8)), len(tracked_pos_t))
             tree = cKDTree(tracked_pos_t)
-            dists, nn = tree.query(fresh_pos, k=k)
+            dists, nn = tree.query(fresh_pos, k=k, workers=_kdtree_workers())
             dists = np.atleast_2d(np.asarray(dists, dtype=np.float64).reshape(len(fresh_pos), -1))
             nn = np.atleast_2d(np.asarray(nn, dtype=np.int64).reshape(len(fresh_pos), -1))
             w = 1.0 / np.maximum(dists, 1e-6)
@@ -7461,6 +8482,11 @@ def main() -> None:
     n_keyframe_items = len(work_items)
     subframes_planned = not sub_enabled
     pbar = tqdm(total=len(work_items), desc=progress_desc)
+    # Backward hop flows reused from the previous keyframe, keyed by (camera, f[c-1], f[c], f[c+1]).
+    hop_bwd_cache: Dict[Tuple[int, int, int, int], Tuple[np.ndarray, float]] = {}
+    # Direct MEMFOF cross-keyframe resize and feature-map caches (pruned to active frames).
+    direct_memfof_small_cache: Dict[int, dict] = {}
+    direct_memfof_fmap_cache: Dict[int, dict] = {}
     work_pos = 0
     while True:
         if not subframes_planned and work_pos == n_keyframe_items:
@@ -7597,16 +8623,81 @@ def main() -> None:
                     back_loaded = build_fresh(back_frame, reconstruct=False)
                 images_prev = back_loaded[1] if back_loaded is not None else images_t
                 fwd_warps, bwd_warps = [], []
-                for cam_idx in range(len(cameras)):
-                    bwd_flow, fwd_flow, flow_scale = temporal_model.triplet_flows(
-                        images_prev[cam_idx], images_t[cam_idx], images_n[cam_idx]
+                if (
+                    (not args.memfof_compose_hops)
+                    and os.environ.get('O4D_MEMFOF_DIRECT_FAST', '1') != '0'
+                ):
+                    # Overlap CPU prepare_triplet with GPU run_prepared_fmaps and reuse
+                    # resized frames + ResNet-34 FPN feature maps across adjacent keyframes.
+                    _use_fmap_cache = os.environ.get('O4D_MEMFOF_FMAP_CACHE', '1') != '0'
+                    _f_prev_arr = (
+                        back_loaded[3].camera_frame_indices
+                        if back_loaded is not None
+                        else cloud_t.camera_frame_indices
                     )
-                    h_img, w_img = images_t[cam_idx].shape[:2]
-                    fwd_warps.append(MemfofTemporalBackend.make_dense(fwd_flow, flow_scale, h_img, w_img))
-                    bwd_warps.append(
-                        MemfofTemporalBackend.make_dense(bwd_flow, flow_scale, h_img, w_img)
-                        if back_loaded is not None else None
-                    )
+                    _f_cur_arr = cloud_t.camera_frame_indices
+                    _f_next_arr = cloud_n.camera_frame_indices
+
+                    def _prep_direct(ci: int):
+                        _keys = (int(_f_prev_arr[ci]), int(_f_cur_arr[ci]), int(_f_next_arr[ci]))
+                        _sc = direct_memfof_small_cache.setdefault(ci, {})
+                        return ci, _keys, temporal_model.prepare_triplet(
+                            images_prev[ci], images_t[ci], images_n[ci],
+                            small_cache=_sc, keys=_keys,
+                        )
+
+                    _fmaps_reused = 0
+                    with ThreadPoolExecutor(max_workers=2) as _dp:
+                        _futs = [_dp.submit(_prep_direct, ci) for ci in range(len(cameras))]
+                        for _fut in _futs:
+                            cam_idx, _fkeys, _prepared = _fut.result()
+                            if _use_fmap_cache:
+                                _fs = direct_memfof_fmap_cache.setdefault(cam_idx, {})
+                                _fin = [_fs.get(k) for k in _fkeys]
+                                _fmaps_reused += sum(1 for x in _fin if x is not None)
+                                (bwd_flow, fwd_flow, flow_scale), _fout = (
+                                    temporal_model.run_prepared_fmaps(_prepared, _fin)
+                                )
+                                # Keep only current (t) and next (t+d) frames for the next keyframe.
+                                _keep_f = {_fkeys[1], _fkeys[2]}
+                                direct_memfof_fmap_cache[cam_idx] = {
+                                    k: f for k, f in zip(_fkeys, _fout)
+                                    if f is not None and k in _keep_f
+                                }
+                            else:
+                                bwd_flow, fwd_flow, flow_scale = temporal_model.run_prepared(_prepared)
+                            _sc = direct_memfof_small_cache.get(cam_idx)
+                            if _sc is not None:
+                                _keep_s = {_fkeys[1], _fkeys[2]}
+                                for _sk in list(_sc.keys()):
+                                    if _sk[0] not in _keep_s:
+                                        _sc.pop(_sk, None)
+                            del _prepared
+                            h_img, w_img = images_t[cam_idx].shape[:2]
+                            fwd_warps.append(
+                                MemfofTemporalBackend.make_dense(fwd_flow, flow_scale, h_img, w_img)
+                            )
+                            bwd_warps.append(
+                                MemfofTemporalBackend.make_dense(bwd_flow, flow_scale, h_img, w_img)
+                                if back_loaded is not None else None
+                            )
+                else:
+                    for cam_idx in range(len(cameras)):
+                        if args.memfof_compose_hops:
+                            # With composed hops these direct flows are never read
+                            # (sampling and layout validation both go through the hops).
+                            bwd_flow = fwd_flow = None
+                            flow_scale = 0.0
+                        else:
+                            bwd_flow, fwd_flow, flow_scale = temporal_model.triplet_flows(
+                                images_prev[cam_idx], images_t[cam_idx], images_n[cam_idx]
+                            )
+                        h_img, w_img = images_t[cam_idx].shape[:2]
+                        fwd_warps.append(MemfofTemporalBackend.make_dense(fwd_flow, flow_scale, h_img, w_img))
+                        bwd_warps.append(
+                            MemfofTemporalBackend.make_dense(bwd_flow, flow_scale, h_img, w_img)
+                            if back_loaded is not None else None
+                        )
                 if args.memfof_compose_hops:
                     # Replace each warp's sampling by delta one-frame hops: hop c -> c+-1 uses the
                     # forward/backward flow of triplet (c-1, c, c+1). Frames are chosen per camera
@@ -7634,24 +8725,94 @@ def main() -> None:
                     centres_b = (
                         list(range(frame_idx, frame_idx - d_hop, -1)) if back_loaded is not None else []
                     )
+                    hop_reused = hop_computed = 0
+                    new_hop_cache: Dict[Tuple[int, int, int, int], Tuple[np.ndarray, float]] = {}
+                    # Schedule hop jobs in original order (camera by camera, centres ascending)
+                    # and overlap CPU triplet preparation with GPU MEMFOF inference.
+                    hop_union = sorted(set(centres_f) | set(centres_b))
+
+                    def _hop_key(cam_i: int, c: int) -> Tuple[int, int, int, int]:
+                        return (
+                            int(cam_i),
+                            int(hop_frames[c - 1][cam_i]),
+                            int(hop_frames[c][cam_i]),
+                            int(hop_frames[c + 1][cam_i]),
+                        )
+
+                    hop_results: Dict[Tuple[int, int], tuple] = {}
+                    hop_jobs: List[Tuple[int, int]] = []
                     for cam_idx in range(len(cameras)):
-                        known = {frame_idx: images_t[cam_idx], frame_idx + d_hop: images_n[cam_idx]}
-                        if back_loaded is not None:
-                            known[frame_idx - d_hop] = images_prev[cam_idx]
+                        for c in hop_union:
+                            cached = hop_bwd_cache.get(_hop_key(cam_idx, c)) if c not in centres_f else None
+                            if cached is not None:
+                                # Only the backward flow and scale are used for centres outside
+                                # centres_f; the forward slot is never read for them.
+                                hop_results[(cam_idx, c)] = (cached[0], None, cached[1])
+                                hop_reused += 1
+                            else:
+                                hop_jobs.append((cam_idx, c))
 
-                        def hop_image(g: int) -> np.ndarray:
-                            if g not in known:
-                                path_g = image_path(
-                                    images_root, cameras[cam_idx], int(hop_frames[g][cam_idx]),
-                                    args.image_pattern,
-                                )
-                                known[g] = np.asarray(Image.open(path_g).convert('RGB'), dtype=np.uint8)
-                            return known[g]
+                    hop_known: Dict[int, Dict[int, np.ndarray]] = {}
+                    hop_small: Dict[int, dict] = {}
+                    hop_fmaps: Dict[int, dict] = {}
+                    hop_fmaps_reused = 0
 
-                        hop_flows = {
-                            c: temporal_model.triplet_flows(hop_image(c - 1), hop_image(c), hop_image(c + 1))
-                            for c in sorted(set(centres_f) | set(centres_b))
-                        }
+                    def _hop_image(cam_i: int, g: int) -> np.ndarray:
+                        known = hop_known.get(cam_i)
+                        if known is None:
+                            known = {frame_idx: images_t[cam_i], frame_idx + d_hop: images_n[cam_i]}
+                            if back_loaded is not None:
+                                known[frame_idx - d_hop] = images_prev[cam_i]
+                            hop_known[cam_i] = known
+                        if g not in known:
+                            path_g = image_path(
+                                images_root, cameras[cam_i], int(hop_frames[g][cam_i]),
+                                args.image_pattern,
+                            )
+                            known[g] = np.asarray(Image.open(path_g).convert('RGB'), dtype=np.uint8)
+                        return known[g]
+
+                    def _hop_prepare(job: Tuple[int, int]):
+                        cam_i, c = job
+                        return temporal_model.prepare_triplet(
+                            _hop_image(cam_i, c - 1), _hop_image(cam_i, c), _hop_image(cam_i, c + 1),
+                            small_cache=hop_small.setdefault(cam_i, {}), keys=(c - 1, c, c + 1),
+                        )
+
+                    with ThreadPoolExecutor(max_workers=1) as hop_pool:
+                        pending = hop_pool.submit(_hop_prepare, hop_jobs[0]) if hop_jobs else None
+                        for j, (cam_idx, c) in enumerate(hop_jobs):
+                            prepared = pending.result()
+                            pending = (
+                                hop_pool.submit(_hop_prepare, hop_jobs[j + 1])
+                                if j + 1 < len(hop_jobs) else None
+                            )
+                            # Reuse MEMFOF feature maps from earlier hops for the same camera/source frame.
+                            _fkeys = (
+                                int(hop_frames[c - 1][cam_idx]),
+                                int(hop_frames[c][cam_idx]),
+                                int(hop_frames[c + 1][cam_idx]),
+                            )
+                            _fstore = hop_fmaps.setdefault(cam_idx, {})
+                            hop_results[(cam_idx, c)], _fout = temporal_model.run_prepared_fmaps(
+                                prepared, [_fstore.get(k) for k in _fkeys]
+                            )
+                            hop_fmaps_reused += sum(1 for k in _fkeys if k in _fstore)
+                            hop_fmaps[cam_idx] = {k: f for k, f in zip(_fkeys, _fout) if f is not None}
+                            hop_computed += 1
+                            del prepared
+                            if j + 1 >= len(hop_jobs) or hop_jobs[j + 1][0] != cam_idx:
+                                # this camera's last job has run; its images are no longer needed
+                                hop_known.pop(cam_idx, None)
+                                hop_small.pop(cam_idx, None)
+                                hop_fmaps.pop(cam_idx, None)
+                    del hop_known, hop_small, hop_fmaps
+
+                    for cam_idx in range(len(cameras)):
+                        hop_flows = {c: hop_results.pop((cam_idx, c)) for c in hop_union}
+                        for c in hop_union:
+                            if c > frame_idx:
+                                new_hop_cache[_hop_key(cam_idx, c)] = (hop_flows[c][0], hop_flows[c][2])
                         h_img, w_img = images_t[cam_idx].shape[:2]
                         fwd_warps[cam_idx] = MemfofTemporalBackend.make_composed_dense(
                             fwd_warps[cam_idx].payload["flow"], fwd_warps[cam_idx].payload["scale"],
@@ -7662,7 +8823,14 @@ def main() -> None:
                                 bwd_warps[cam_idx].payload["flow"], bwd_warps[cam_idx].payload["scale"],
                                 h_img, w_img, [(hop_flows[c][0], hop_flows[c][2]) for c in centres_b],
                             )
-                        del known, hop_flows
+                        del hop_flows
+                    hop_bwd_cache = new_hop_cache
+                    print(
+                        f'[hop-cache] frame {frame_idx}: MEMFOF hop flows reused {hop_reused}, '
+                        f'computed {hop_computed}, kept {len(hop_bwd_cache)} for the next keyframe; '
+                        f'feature maps reused {hop_fmaps_reused} of {3 * hop_computed}',
+                        flush=True,
+                    )
                 del images_prev
                 _log_mem(args.log_memory, f'after memfof flows {frame_idx}')
 
@@ -8068,7 +9236,7 @@ def main() -> None:
 
     _atomic_savez(
         output_path,
-        compressed=True,
+        compressed=(os.environ.get('O4D_NPZ_COMPRESS', '0') != '0'),
         positions=arrays["positions"],
         colors=arrays["colors"],
         velocities=arrays["velocities"],
